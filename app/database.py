@@ -1,0 +1,681 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+
+from app.models import (
+    DiscoveredSession,
+    DiscoveredTask,
+    EventRecord,
+    RuntimeState,
+    SessionProfile,
+    TaskConfig,
+    TaskRecord,
+)
+
+
+class Database:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._connection.row_factory = sqlite3.Row
+
+    def initialize(self) -> None:
+        with self._lock, self._connection:
+            self._connection.executescript(
+                """
+                PRAGMA foreign_keys = ON;
+
+                CREATE TABLE IF NOT EXISTS allowed_users (
+                    user_id INTEGER PRIMARY KEY,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS session_profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    api_id INTEGER,
+                    api_hash TEXT,
+                    active INTEGER NOT NULL DEFAULT 1,
+                    available INTEGER NOT NULL DEFAULT 1,
+                    last_seen_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    relative_path TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    available INTEGER NOT NULL DEFAULT 1,
+                    daily_time TEXT,
+                    order_index INTEGER NOT NULL DEFAULT 0,
+                    session_profile_id INTEGER,
+                    auto_restart INTEGER NOT NULL DEFAULT 1,
+                    last_seen_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (session_profile_id) REFERENCES session_profiles(id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS runtime_state (
+                    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+                    active_task_id INTEGER,
+                    active_task_name TEXT,
+                    run_id TEXT,
+                    pid INTEGER,
+                    started_at TEXT,
+                    reason TEXT,
+                    status TEXT,
+                    restart_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    next_schedule_at TEXT,
+                    next_schedule_task_id INTEGER,
+                    next_schedule_task_name TEXT,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    level TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    task_id INTEGER,
+                    task_name TEXT,
+                    message TEXT NOT NULL,
+                    details_json TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS task_configs (
+                    task_id INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (task_id, key),
+                    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                );
+                """
+            )
+            self._connection.execute(
+                """
+                INSERT INTO runtime_state (
+                    singleton_id,
+                    active_task_id,
+                    active_task_name,
+                    run_id,
+                    pid,
+                    started_at,
+                    reason,
+                    status,
+                    restart_count,
+                    last_error,
+                    next_schedule_at,
+                    next_schedule_task_id,
+                    next_schedule_task_name,
+                    updated_at
+                )
+                VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL, 'idle', 0, NULL, NULL, NULL, NULL, ?)
+                ON CONFLICT(singleton_id) DO NOTHING
+                """,
+                (self._utcnow(),),
+            )
+            self._migrate_locked()
+
+    def _migrate_locked(self) -> None:
+        for column, col_type, default in [
+            ("last_run_at", "TEXT", "NULL"),
+            ("last_exit_code", "INTEGER", "NULL"),
+            ("total_restarts", "INTEGER", "0"),
+        ]:
+            try:
+                self._connection.execute(
+                    f"ALTER TABLE tasks ADD COLUMN {column} {col_type} DEFAULT {default}"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+    @staticmethod
+    def _utcnow() -> str:
+        return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+    def bootstrap_allowed_users(self, user_ids: set[int]) -> None:
+        with self._lock, self._connection:
+            for user_id in sorted(user_ids):
+                self._connection.execute(
+                    "INSERT OR IGNORE INTO allowed_users (user_id, created_at) VALUES (?, ?)",
+                    (user_id, self._utcnow()),
+                )
+
+    def list_allowed_users(self) -> list[int]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT user_id FROM allowed_users ORDER BY user_id ASC"
+            ).fetchall()
+        return [int(row["user_id"]) for row in rows]
+
+    def add_allowed_user(self, user_id: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT OR IGNORE INTO allowed_users (user_id, created_at) VALUES (?, ?)",
+                (user_id, self._utcnow()),
+            )
+
+    def remove_allowed_user(self, user_id: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("DELETE FROM allowed_users WHERE user_id = ?", (user_id,))
+
+    def sync_tasks(self, discovered_tasks: Sequence[DiscoveredTask]) -> None:
+        now = self._utcnow()
+        discovered = {task.relative_path: task for task in discovered_tasks}
+
+        with self._lock, self._connection:
+            rows = self._connection.execute(
+                "SELECT id, relative_path FROM tasks ORDER BY order_index ASC, id ASC"
+            ).fetchall()
+            existing = {row["relative_path"]: row for row in rows}
+            max_order = self._connection.execute(
+                "SELECT COALESCE(MAX(order_index), 0) AS max_order FROM tasks"
+            ).fetchone()["max_order"]
+
+            for relative_path in sorted(discovered):
+                if relative_path in existing:
+                    self._connection.execute(
+                        """
+                        UPDATE tasks
+                        SET available = 1, last_seen_at = ?, updated_at = ?, name = ?
+                        WHERE relative_path = ?
+                        """,
+                        (now, now, relative_path, relative_path),
+                    )
+                else:
+                    max_order += 1
+                    self._connection.execute(
+                        """
+                        INSERT INTO tasks (
+                            name,
+                            relative_path,
+                            enabled,
+                            available,
+                            daily_time,
+                            order_index,
+                            session_profile_id,
+                            auto_restart,
+                            last_seen_at,
+                            created_at,
+                            updated_at
+                        )
+                        VALUES (?, ?, 0, 1, NULL, ?, NULL, 1, ?, ?, ?)
+                        """,
+                        (relative_path, relative_path, max_order, now, now, now),
+                    )
+
+            for relative_path in existing:
+                if relative_path not in discovered:
+                    self._connection.execute(
+                        "UPDATE tasks SET available = 0, updated_at = ? WHERE relative_path = ?",
+                        (now, relative_path),
+                    )
+
+            self._normalize_order_indexes_locked()
+
+    def sync_session_profiles(self, discovered_sessions: Sequence[DiscoveredSession]) -> None:
+        now = self._utcnow()
+        discovered = {session.relative_path: session for session in discovered_sessions}
+
+        with self._lock, self._connection:
+            rows = self._connection.execute(
+                "SELECT id, relative_path FROM session_profiles ORDER BY name ASC"
+            ).fetchall()
+            existing = {row["relative_path"]: row for row in rows}
+
+            for relative_path, session in discovered.items():
+                if relative_path in existing:
+                    self._connection.execute(
+                        """
+                        UPDATE session_profiles
+                        SET available = 1, last_seen_at = ?, updated_at = ?, name = ?
+                        WHERE relative_path = ?
+                        """,
+                        (now, now, session.name, relative_path),
+                    )
+                else:
+                    self._connection.execute(
+                        """
+                        INSERT INTO session_profiles (
+                            name,
+                            relative_path,
+                            api_id,
+                            api_hash,
+                            active,
+                            available,
+                            last_seen_at,
+                            created_at,
+                            updated_at
+                        )
+                        VALUES (?, ?, NULL, NULL, 1, 1, ?, ?, ?)
+                        """,
+                        (session.name, relative_path, now, now, now),
+                    )
+
+            for relative_path in existing:
+                if relative_path not in discovered:
+                    self._connection.execute(
+                        "UPDATE session_profiles SET available = 0, updated_at = ? WHERE relative_path = ?",
+                        (now, relative_path),
+                    )
+
+    def list_tasks(self) -> list[TaskRecord]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT t.*, s.name AS session_profile_name
+                FROM tasks AS t
+                LEFT JOIN session_profiles AS s ON s.id = t.session_profile_id
+                ORDER BY t.order_index ASC, t.name ASC
+                """
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def list_schedule_tasks(self) -> list[TaskRecord]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT t.*, s.name AS session_profile_name
+                FROM tasks AS t
+                LEFT JOIN session_profiles AS s ON s.id = t.session_profile_id
+                WHERE t.enabled = 1 AND t.available = 1 AND t.daily_time IS NOT NULL
+                ORDER BY t.daily_time ASC, t.order_index ASC, t.name ASC
+                """
+            ).fetchall()
+        return [self._task_from_row(row) for row in rows]
+
+    def get_task(self, task_id: int) -> TaskRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT t.*, s.name AS session_profile_name
+                FROM tasks AS t
+                LEFT JOIN session_profiles AS s ON s.id = t.session_profile_id
+                WHERE t.id = ?
+                """,
+                (task_id,),
+            ).fetchone()
+        return self._task_from_row(row) if row else None
+
+    def get_task_by_name(self, name: str) -> TaskRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT t.*, s.name AS session_profile_name
+                FROM tasks AS t
+                LEFT JOIN session_profiles AS s ON s.id = t.session_profile_id
+                WHERE t.name = ?
+                """,
+                (name,),
+            ).fetchone()
+        return self._task_from_row(row) if row else None
+
+    def update_task(self, task_id: int, **fields: object) -> None:
+        if not fields:
+            return
+        allowed_fields = {
+            "enabled",
+            "available",
+            "daily_time",
+            "order_index",
+            "session_profile_id",
+            "auto_restart",
+            "name",
+            "relative_path",
+            "last_run_at",
+            "last_exit_code",
+            "total_restarts",
+        }
+        for key in fields:
+            if key not in allowed_fields:
+                raise ValueError(f"Unsupported task field: {key}")
+
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        values = [self._bool_to_int_if_needed(value) for value in fields.values()]
+        values.extend([self._utcnow(), task_id])
+        with self._lock, self._connection:
+            self._connection.execute(
+                f"UPDATE tasks SET {assignments}, updated_at = ? WHERE id = ?",
+                values,
+            )
+            self._normalize_order_indexes_locked()
+
+    def move_task(self, task_id: int, direction: str) -> None:
+        if direction not in {"up", "down"}:
+            raise ValueError("direction must be 'up' or 'down'")
+
+        with self._lock, self._connection:
+            rows = self._connection.execute(
+                "SELECT id FROM tasks ORDER BY order_index ASC, name ASC"
+            ).fetchall()
+            ordered_ids = [int(row["id"]) for row in rows]
+            if task_id not in ordered_ids:
+                return
+            index = ordered_ids.index(task_id)
+            other_index = index - 1 if direction == "up" else index + 1
+            if other_index < 0 or other_index >= len(ordered_ids):
+                return
+            ordered_ids[index], ordered_ids[other_index] = ordered_ids[other_index], ordered_ids[index]
+            for order_index, current_id in enumerate(ordered_ids, start=1):
+                self._connection.execute(
+                    "UPDATE tasks SET order_index = ?, updated_at = ? WHERE id = ?",
+                    (order_index, self._utcnow(), current_id),
+                )
+
+    def list_session_profiles(self) -> list[SessionProfile]:
+        with self._lock:
+            rows = self._connection.execute("SELECT * FROM session_profiles ORDER BY name ASC").fetchall()
+        return [self._session_from_row(row) for row in rows]
+
+    def get_session_profile(self, session_profile_id: int) -> SessionProfile | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM session_profiles WHERE id = ?",
+                (session_profile_id,),
+            ).fetchone()
+        return self._session_from_row(row) if row else None
+
+    def update_session_profile(self, session_profile_id: int, **fields: object) -> None:
+        if not fields:
+            return
+        allowed_fields = {"name", "api_id", "api_hash", "active", "available", "relative_path"}
+        for key in fields:
+            if key not in allowed_fields:
+                raise ValueError(f"Unsupported session profile field: {key}")
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        values = [self._bool_to_int_if_needed(value) for value in fields.values()]
+        values.extend([self._utcnow(), session_profile_id])
+        with self._lock, self._connection:
+            self._connection.execute(
+                f"UPDATE session_profiles SET {assignments}, updated_at = ? WHERE id = ?",
+                values,
+            )
+
+    def get_runtime_state(self) -> RuntimeState:
+        with self._lock:
+            row = self._connection.execute("SELECT * FROM runtime_state WHERE singleton_id = 1").fetchone()
+        if row is None:
+            return RuntimeState(
+                active_task_id=None,
+                active_task_name=None,
+                run_id=None,
+                pid=None,
+                started_at=None,
+                reason=None,
+                status="idle",
+                restart_count=0,
+                last_error=None,
+                next_schedule_at=None,
+                next_schedule_task_id=None,
+                next_schedule_task_name=None,
+                updated_at=self._utcnow(),
+            )
+        return self._runtime_from_row(row)
+
+    def set_runtime_state(
+        self,
+        *,
+        active_task_id: int | None,
+        active_task_name: str | None,
+        run_id: str | None,
+        pid: int | None,
+        started_at: str | None,
+        reason: str | None,
+        status: str,
+        restart_count: int,
+        last_error: str | None,
+        next_schedule_at: str | None,
+        next_schedule_task_id: int | None,
+        next_schedule_task_name: str | None,
+    ) -> None:
+        updated_at = self._utcnow()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                UPDATE runtime_state
+                SET
+                    active_task_id = ?,
+                    active_task_name = ?,
+                    run_id = ?,
+                    pid = ?,
+                    started_at = ?,
+                    reason = ?,
+                    status = ?,
+                    restart_count = ?,
+                    last_error = ?,
+                    next_schedule_at = ?,
+                    next_schedule_task_id = ?,
+                    next_schedule_task_name = ?,
+                    updated_at = ?
+                WHERE singleton_id = 1
+                """,
+                (
+                    active_task_id,
+                    active_task_name,
+                    run_id,
+                    pid,
+                    started_at,
+                    reason,
+                    status,
+                    restart_count,
+                    last_error,
+                    next_schedule_at,
+                    next_schedule_task_id,
+                    next_schedule_task_name,
+                    updated_at,
+                ),
+            )
+
+    def clear_runtime_state(self, *, status: str = "idle", last_error: str | None = None) -> None:
+        self.set_runtime_state(
+            active_task_id=None,
+            active_task_name=None,
+            run_id=None,
+            pid=None,
+            started_at=None,
+            reason=None,
+            status=status,
+            restart_count=0,
+            last_error=last_error,
+            next_schedule_at=None,
+            next_schedule_task_id=None,
+            next_schedule_task_name=None,
+        )
+
+    def add_event(
+        self,
+        *,
+        level: str,
+        kind: str,
+        message: str,
+        task_id: int | None = None,
+        task_name: str | None = None,
+        details: dict[str, object] | None = None,
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO events (created_at, level, kind, task_id, task_name, message, details_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self._utcnow(),
+                    level,
+                    kind,
+                    task_id,
+                    task_name,
+                    message,
+                    json.dumps(details, ensure_ascii=True) if details else None,
+                ),
+            )
+
+    def list_events(
+        self,
+        limit: int = 20,
+        level: str | None = None,
+        offset: int = 0,
+    ) -> list[EventRecord]:
+        with self._lock:
+            query = "SELECT * FROM events"
+            params: list[object] = []
+            if level:
+                query += " WHERE level = ?"
+                params.append(level)
+            query += " ORDER BY id DESC LIMIT ? OFFSET ?"
+            params.extend([limit, offset])
+            rows = self._connection.execute(query, params).fetchall()
+        return [self._event_from_row(row) for row in rows]
+
+    def count_events(self, level: str | None = None) -> int:
+        with self._lock:
+            query = "SELECT COUNT(*) as cnt FROM events"
+            params: list[object] = []
+            if level:
+                query += " WHERE level = ?"
+                params.append(level)
+            row = self._connection.execute(query, params).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def list_task_configs(self, task_id: int) -> list[TaskConfig]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM task_configs WHERE task_id = ? ORDER BY key ASC",
+                (task_id,),
+            ).fetchall()
+        return [self._config_from_row(row) for row in rows]
+
+    def get_task_config(self, task_id: int, key: str) -> TaskConfig | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM task_configs WHERE task_id = ? AND key = ?",
+                (task_id, key),
+            ).fetchone()
+        return self._config_from_row(row) if row else None
+
+    def set_task_config(self, task_id: int, key: str, value: str) -> None:
+        now = self._utcnow()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO task_configs (task_id, key, value, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(task_id, key) DO UPDATE SET value = ?, updated_at = ?
+                """,
+                (task_id, key, value, now, value, now),
+            )
+
+    def delete_task_config(self, task_id: int, key: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "DELETE FROM task_configs WHERE task_id = ? AND key = ?",
+                (task_id, key),
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def _normalize_order_indexes_locked(self) -> None:
+        rows = self._connection.execute(
+            "SELECT id FROM tasks ORDER BY order_index ASC, name ASC, id ASC"
+        ).fetchall()
+        for index, row in enumerate(rows, start=1):
+            self._connection.execute(
+                "UPDATE tasks SET order_index = ? WHERE id = ?",
+                (index, row["id"]),
+            )
+
+    @staticmethod
+    def _bool_to_int_if_needed(value: object) -> object:
+        if isinstance(value, bool):
+            return 1 if value else 0
+        return value
+
+    @staticmethod
+    def _task_from_row(row: sqlite3.Row) -> TaskRecord:
+        return TaskRecord(
+            id=int(row["id"]),
+            name=str(row["name"]),
+            relative_path=str(row["relative_path"]),
+            enabled=bool(row["enabled"]),
+            available=bool(row["available"]),
+            daily_time=row["daily_time"],
+            order_index=int(row["order_index"]),
+            session_profile_id=int(row["session_profile_id"]) if row["session_profile_id"] is not None else None,
+            session_profile_name=row["session_profile_name"],
+            auto_restart=bool(row["auto_restart"]),
+            last_seen_at=row["last_seen_at"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            last_run_at=row["last_run_at"] if "last_run_at" in row.keys() else None,
+            last_exit_code=int(row["last_exit_code"]) if "last_exit_code" in row.keys() and row["last_exit_code"] is not None else None,
+            total_restarts=int(row["total_restarts"]) if "total_restarts" in row.keys() and row["total_restarts"] is not None else 0,
+        )
+
+    @staticmethod
+    def _session_from_row(row: sqlite3.Row) -> SessionProfile:
+        return SessionProfile(
+            id=int(row["id"]),
+            name=str(row["name"]),
+            relative_path=str(row["relative_path"]),
+            api_id=int(row["api_id"]) if row["api_id"] is not None else None,
+            api_hash=row["api_hash"],
+            active=bool(row["active"]),
+            available=bool(row["available"]),
+            last_seen_at=row["last_seen_at"],
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _runtime_from_row(row: sqlite3.Row) -> RuntimeState:
+        return RuntimeState(
+            active_task_id=int(row["active_task_id"]) if row["active_task_id"] is not None else None,
+            active_task_name=row["active_task_name"],
+            run_id=row["run_id"],
+            pid=int(row["pid"]) if row["pid"] is not None else None,
+            started_at=row["started_at"],
+            reason=row["reason"],
+            status=row["status"],
+            restart_count=int(row["restart_count"]),
+            last_error=row["last_error"],
+            next_schedule_at=row["next_schedule_at"],
+            next_schedule_task_id=int(row["next_schedule_task_id"]) if row["next_schedule_task_id"] is not None else None,
+            next_schedule_task_name=row["next_schedule_task_name"],
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _event_from_row(row: sqlite3.Row) -> EventRecord:
+        return EventRecord(
+            id=int(row["id"]),
+            created_at=str(row["created_at"]),
+            level=str(row["level"]),
+            kind=str(row["kind"]),
+            task_id=int(row["task_id"]) if row["task_id"] is not None else None,
+            task_name=row["task_name"],
+            message=str(row["message"]),
+            details_json=row["details_json"],
+        )
+
+    @staticmethod
+    def _config_from_row(row: sqlite3.Row) -> TaskConfig:
+        return TaskConfig(
+            task_id=int(row["task_id"]),
+            key=str(row["key"]),
+            value=str(row["value"]),
+            updated_at=str(row["updated_at"]),
+        )
