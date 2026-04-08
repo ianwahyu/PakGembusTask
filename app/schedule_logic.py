@@ -35,7 +35,7 @@ def _next_occurrence(after: datetime, value: str) -> datetime:
 
 
 def scheduled_tasks(tasks: list[TaskRecord]) -> list[TaskRecord]:
-    return [task for task in tasks if task.enabled and task.available and task.daily_time]
+    return [task for task in tasks if task.enabled and task.available and task.schedule_enabled and task.daily_time]
 
 
 def winner_for_time(tasks: list[TaskRecord], value: str) -> tuple[TaskRecord | None, list[TaskRecord]]:
@@ -91,4 +91,3 @@ def schedule_lines(tasks: list[TaskRecord]) -> list[str]:
 
 def format_local_date(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
-

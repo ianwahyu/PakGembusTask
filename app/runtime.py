@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
+import sys
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -20,6 +23,7 @@ from app.database import Database
 from app.discovery import discover_sessions, discover_tasks, task_log_filename
 from app.models import RuntimeState, SessionProfile, TaskRecord
 from app.schedule_logic import format_local_date, next_schedule, winner_for_now, winner_for_time
+from app.ui_text import kv, notice
 
 BACKOFF_DELAYS = (10, 30, 60, 300)
 
@@ -88,6 +92,12 @@ class TaskRuntimeManager:
 
     async def handle_schedule_tick(self, slot_time: str) -> None:
         async with self._lock:
+            if self.database.get_scheduler_status() != "active":
+                if self._active is not None:
+                    self._persist_runtime_locked(self._active, status="running", last_error=None)
+                else:
+                    self.database.clear_runtime_state(status="idle")
+                return
             tasks = self.database.list_tasks()
             winner, skipped = winner_for_time(tasks, slot_time)
             for skipped_task in skipped:
@@ -113,6 +123,8 @@ class TaskRuntimeManager:
             task = self.database.get_task(task_id)
             if task is None:
                 raise ValueError("Task not found")
+            if not task.enabled:
+                raise ValueError("Task nonaktif. Enable dulu sebelum dijalankan.")
             if not task.available:
                 raise ValueError("Task file is not available in tasks folder")
             if self._active is not None:
@@ -126,6 +138,19 @@ class TaskRuntimeManager:
     async def stop_active_task(self, reason: str = "manual stop", notify: bool = True) -> None:
         async with self._lock:
             await self._stop_process_locked(reason, notify=notify)
+
+    async def pause_scheduler(self) -> None:
+        async with self._lock:
+            self.database.set_scheduler_status("paused")
+            if self._active is not None:
+                self._persist_runtime_locked(self._active, status="running", last_error=None)
+            else:
+                self.database.clear_runtime_state(status="idle")
+
+    async def resume_scheduler(self) -> None:
+        async with self._lock:
+            self.database.set_scheduler_status("active")
+            await self._reconcile_schedule_locked(start_if_missing=True)
 
     def runtime_state(self) -> RuntimeState:
         return self.database.get_runtime_state()
@@ -154,8 +179,16 @@ class TaskRuntimeManager:
             )
 
     async def _reconcile_schedule_locked(self, *, start_if_missing: bool) -> None:
+        scheduler_status = self.database.get_scheduler_status()
         tasks = self.database.list_tasks()
         winner = winner_for_now(tasks, self._now())
+
+        if scheduler_status != "active":
+            if self._active is not None:
+                self._persist_runtime_locked(self._active, status="running", last_error=None)
+            else:
+                self.database.clear_runtime_state(status="idle")
+            return
 
         if self._active is None:
             if winner is not None and start_if_missing:
@@ -199,8 +232,9 @@ class TaskRuntimeManager:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_handle = open(log_path, "ab", buffering=0)
 
+        cwd = self._resolve_working_dir(task)
         spawn_kwargs: dict[str, object] = {
-            "cwd": str(self.settings.base_dir),
+            "cwd": str(cwd),
             "env": env,
             "stdout": log_handle,
             "stderr": asyncio.subprocess.STDOUT,
@@ -210,10 +244,9 @@ class TaskRuntimeManager:
         else:
             spawn_kwargs["start_new_session"] = True
 
-        script_path = self.settings.tasks_dir / task.relative_path
+        command = self._build_exec_command(task, env)
         process = await asyncio.create_subprocess_exec(
-            self.settings.python_bin,
-            str(script_path),
+            *command,
             **spawn_kwargs,
         )
 
@@ -257,7 +290,19 @@ class TaskRuntimeManager:
             f"Session: {session_name}\n"
             f"Time: {format_local_date(started_at)}"
         )
-        await self._notify(msg)
+        await self._notify(
+            notice(
+                "run",
+                "Task started",
+                [
+                    kv("Task", task.name, code_style=True),
+                    kv("Reason", reason, code_style=True),
+                    kv("PID", process.pid, code_style=True),
+                    kv("Session", session_name, code_style=True),
+                    kv("Time", format_local_date(started_at), code_style=True),
+                ],
+            )
+        )
 
         active.watcher_task = asyncio.create_task(self._watch_process(active))
 
@@ -338,7 +383,18 @@ class TaskRuntimeManager:
                     f"Uptime: {uptime}\n"
                     f"Exit code: {return_code}"
                 )
-                await self._notify(msg)
+                await self._notify(
+                    notice(
+                        "stop",
+                        "Task stopped",
+                        [
+                            kv("Task", active.task.name, code_style=True),
+                            kv("Reason", active.stop_reason or "requested", code_style=True),
+                            kv("Uptime", uptime, code_style=True),
+                            kv("Exit code", return_code, code_style=True),
+                        ],
+                    )
+                )
             return
 
         error_message = f"{active.task.name} exited unexpectedly with code {return_code}."
@@ -388,7 +444,18 @@ class TaskRuntimeManager:
                 f"Uptime: {uptime}\n"
                 f"Auto-restart: {delay_seconds}s (attempt {restart_count})"
             )
-            await self._notify(msg)
+            await self._notify(
+                notice(
+                    "warning",
+                    "Task crashed",
+                    [
+                        kv("Task", active.task.name, code_style=True),
+                        kv("Exit code", return_code, code_style=True),
+                        kv("Uptime", uptime, code_style=True),
+                        kv("Auto-restart", f"{delay_seconds}s (attempt {restart_count})", code_style=True),
+                    ],
+                )
+            )
             self._pending_restart = asyncio.create_task(
                 self._restart_after_delay(
                     task_id=active.task.id,
@@ -409,7 +476,17 @@ class TaskRuntimeManager:
                 f"Exit code: {return_code}\n"
                 f"Uptime: {uptime}"
             )
-            await self._notify(msg)
+            await self._notify(
+                notice(
+                    "error",
+                    "Task crashed",
+                    [
+                        kv("Task", active.task.name, code_style=True),
+                        kv("Exit code", return_code, code_style=True),
+                        kv("Uptime", uptime, code_style=True),
+                    ],
+                )
+            )
 
     async def _restart_after_delay(
         self,
@@ -429,6 +506,8 @@ class TaskRuntimeManager:
                 task = self.database.get_task(task_id)
                 if task is None or not task.available:
                     return
+                if not task.enabled:
+                    return
 
                 if reason == "manual":
                     if manual_until is None or self._now() >= manual_until:
@@ -446,6 +525,87 @@ class TaskRuntimeManager:
                 )
         except asyncio.CancelledError:
             return
+
+    _EXTENSION_RUNNERS: dict[str, list[str]] = {
+        ".py": ["python"],
+        ".sh": ["bash", "sh"],
+        ".bash": ["bash"],
+        ".js": ["node"],
+        ".ts": ["npx", "ts-node"],
+        ".rb": ["ruby"],
+        ".pl": ["perl"],
+        ".lua": ["lua"],
+        ".bat": [],
+        ".cmd": [],
+        ".ps1": ["pwsh", "powershell"],
+        ".exe": [],
+    }
+
+    _SELF_RUN_EXTENSIONS: frozenset[str] = frozenset({".bat", ".cmd", ".exe"})
+
+    def _resolve_runner(self, task: TaskRecord, env: dict[str, str]) -> str | None:
+        if task.task_type != "discovered_file":
+            return None
+
+        config_runner = env.get("TASK_CONFIG_RUNNER", "").strip()
+
+        if task.runner:
+            if task.runner.lower() in ("none", "direct", "self"):
+                return None
+            return task.runner
+
+        if config_runner:
+            if config_runner.lower() in ("none", "direct", "self"):
+                return None
+            return config_runner
+
+        ext = Path(task.relative_path).suffix.lower()
+
+        if ext in self._SELF_RUN_EXTENSIONS:
+            return None
+
+        candidates = self._EXTENSION_RUNNERS.get(ext, [self.settings.python_bin or sys.executable])
+        for candidate in candidates:
+            if shutil.which(candidate):
+                return candidate
+
+        return candidates[0] if candidates else (self.settings.python_bin or sys.executable)
+
+    def _build_exec_command(self, task: TaskRecord, env: dict[str, str]) -> list[str]:
+        if task.task_type == "command":
+            if not task.entry_command:
+                raise ValueError("Task command belum punya executable utama.")
+            args = self._parse_task_args(task.entry_args_json)
+            return [task.entry_command, *args]
+
+        if not task.relative_path:
+            raise ValueError("Task file tidak punya relative path.")
+
+        script_path = self.settings.tasks_dir / task.relative_path
+        runner = self._resolve_runner(task, env)
+        if runner is None:
+            return [str(script_path)]
+        return [runner, str(script_path)]
+
+    @staticmethod
+    def _parse_task_args(raw: str | None) -> list[str]:
+        if not raw:
+            return []
+        try:
+            decoded = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Argumen task command bukan JSON array yang valid.") from exc
+        if not isinstance(decoded, list) or not all(isinstance(item, str) for item in decoded):
+            raise ValueError("Argumen task command harus berupa array string.")
+        return decoded
+
+    def _resolve_working_dir(self, task: TaskRecord) -> Path:
+        if not task.working_dir:
+            return self.settings.base_dir
+        candidate = Path(task.working_dir)
+        if not candidate.is_absolute():
+            candidate = self.settings.base_dir / candidate
+        return candidate.resolve()
 
     def _build_task_env(
         self,
@@ -519,6 +679,7 @@ class TaskRuntimeManager:
             next_schedule_at=next_slot.scheduled_at.isoformat() if next_slot else None,
             next_schedule_task_id=next_slot.task.id if next_slot else None,
             next_schedule_task_name=next_slot.task.name if next_slot else None,
+            scheduler_status=self.database.get_scheduler_status(),
         )
 
     async def _notify(self, message: str) -> None:

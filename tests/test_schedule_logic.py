@@ -21,9 +21,11 @@ def build_task(
         id=task_id,
         name=name,
         relative_path=name,
+        task_type="discovered_file",
         enabled=enabled,
         available=available,
         daily_time=daily_time,
+        schedule_enabled=True,
         order_index=order_index,
         session_profile_id=None,
         session_profile_name=None,
@@ -84,7 +86,16 @@ class ScheduleLogicTests(unittest.TestCase):
         self.assertEqual(next_slot.scheduled_at.hour, 8)
         self.assertEqual(next_slot.scheduled_at.day, 7)
 
+    def test_schedule_disabled_task_is_ignored(self) -> None:
+        task_enabled = build_task(1, "xx1.py", "08:00", order_index=1)
+        task_disabled = build_task(2, "xx2.py", "09:00", order_index=2)
+        task_disabled.schedule_enabled = False
+        now = datetime(2026, 4, 6, 8, 30, tzinfo=self.tz)
+        winner = winner_for_now([task_enabled, task_disabled], now)
+        self.assertIsNotNone(winner)
+        assert winner is not None
+        self.assertEqual(winner.task.name, "xx1.py")
+
 
 if __name__ == "__main__":
     unittest.main()
-

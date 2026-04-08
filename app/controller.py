@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
@@ -16,10 +17,12 @@ from app.logging_utils import setup_logging, tail_file
 from app.models import TaskRecord
 from app.runtime import TaskRuntimeManager
 from app.schedule_logic import format_local_date, next_schedule, schedule_lines, validate_daily_time, winner_for_now
+from app.ui_text import EMOJI, bold, code, escape_md, hint, join_lines, kv, notice, screen_title, section, status_line
 
 PAGE_SIZE = 6
 EVENT_PAGE_SIZE = 8
 SEPARATOR = "\u2501" * 20
+MARKDOWN_PARSE_MODE = "md"
 
 
 @dataclass(slots=True)
@@ -78,7 +81,7 @@ class ControllerApp:
     async def notify_admins(self, message: str) -> None:
         for user_id in self.database.list_allowed_users():
             with suppress(Exception):
-                await self.client.send_message(user_id, message)
+                await self.client.send_message(user_id, message, parse_mode=MARKDOWN_PARSE_MODE)
 
     async def handle_message(self, event: events.NewMessage.Event) -> None:
         text = (event.raw_text or "").strip()
@@ -90,7 +93,7 @@ class ControllerApp:
 
         if text.startswith("/cancel"):
             self.prompts.pop(event.sender_id, None)
-            await event.reply("Prompt dibatalkan.")
+            await self._reply(event, notice("info", "Prompt dibatalkan"))
             return
 
         if await self._handle_prompt(event, text):
@@ -102,13 +105,28 @@ class ControllerApp:
 
         if text.startswith("/refresh"):
             await self._refresh_runtime()
-            await event.reply("Folder task/session berhasil di-refresh.")
+            await self._reply(
+                event,
+                notice("refresh", "Folder berhasil di-refresh", [kv("Status", "task & session diperbarui")]),
+            )
             await self._show_dashboard(event)
             return
 
         if text.startswith("/stop"):
             await self.runtime.stop_active_task(reason=f"manual stop by {event.sender_id}")
-            await event.reply("Task aktif dihentikan.")
+            await self._reply(event, notice("stop", "Task aktif dihentikan"))
+            await self._show_dashboard(event)
+            return
+
+        if text.startswith("/pause"):
+            await self.runtime.pause_scheduler()
+            await self._reply(event, notice("paused", "Scheduler di-pause"))
+            await self._show_dashboard(event)
+            return
+
+        if text.startswith("/resume"):
+            await self.runtime.resume_scheduler()
+            await self._reply(event, notice("success", "Scheduler di-resume"))
             await self._show_dashboard(event)
             return
 
@@ -116,19 +134,30 @@ class ControllerApp:
             task_name = text.split(maxsplit=1)[1].strip()
             task = self.database.get_task_by_name(task_name)
             if task is None:
-                await event.reply(f"Task `{task_name}` tidak ditemukan.")
+                await self._reply(
+                    event,
+                    notice("warning", "Task tidak ditemukan", [kv("Task", task_name, code_style=True)]),
+                )
                 return
             try:
                 await self.runtime.run_task_now(task.id)
             except ValueError as exc:
-                await event.reply(str(exc))
+                await self._reply(event, notice("warning", "Task gagal dijalankan", [escape_md(str(exc))]))
                 return
-            await event.reply(f"Task `{task.name}` dijalankan sekarang.")
+            await self._reply(
+                event,
+                notice("run", "Task dijalankan", [kv("Task", task.name, code_style=True)]),
+            )
             await self._show_dashboard(event)
             return
 
-        await event.reply(
-            "Command tidak dikenal. Gunakan /start, /status, /refresh, /run <task>, /stop, atau /cancel."
+        await self._reply(
+            event,
+            notice(
+                "warning",
+                "Command tidak dikenal",
+                [escape_md("Gunakan /start, /status, /refresh, /run <task>, /stop, /pause, /resume, atau /cancel.")],
+            ),
         )
 
     async def handle_callback(self, event: events.CallbackQuery.Event) -> None:
@@ -153,6 +182,14 @@ class ControllerApp:
             await self._refresh_runtime()
             await self._show_dashboard(event, notice="Folder task/session berhasil di-refresh.")
             return
+        if data == "sched:pause":
+            await self.runtime.pause_scheduler()
+            await self._show_dashboard(event, notice="Scheduler di-pause.")
+            return
+        if data == "sched:resume":
+            await self.runtime.resume_scheduler()
+            await self._show_dashboard(event, notice="Scheduler di-resume.")
+            return
         if data == "nav:quickrun":
             await self._show_quick_run(event)
             return
@@ -161,6 +198,9 @@ class ControllerApp:
             return
         if data.startswith("nav:sched:"):
             await self._show_schedule_page(event, int(data.rsplit(":", maxsplit=1)[1]))
+            return
+        if data.startswith("nav:schedadv:"):
+            await self._show_schedule_order_page(event, int(data.rsplit(":", maxsplit=1)[1]))
             return
         if data.startswith("nav:sess:"):
             await self._show_sessions_page(event, int(data.rsplit(":", maxsplit=1)[1]))
@@ -173,6 +213,10 @@ class ControllerApp:
             return
         if data.startswith("task:view:"):
             await self._show_task_detail(event, int(data.rsplit(":", maxsplit=1)[1]))
+            return
+        if data == "task:new_command":
+            self.prompts[event.sender_id] = PromptState(kind="task_create_name", target_id=None, return_view="tasks")
+            await event.answer("Kirim nama task command baru.", alert=True)
             return
         if data.startswith("task:toggle:"):
             task_id = int(data.rsplit(":", maxsplit=1)[1])
@@ -190,10 +234,42 @@ class ControllerApp:
                 self.database.update_task(task.id, auto_restart=not task.auto_restart)
             await self._show_task_detail(event, task_id, notice="Auto-restart diperbarui.")
             return
+        if data.startswith("task:schedule_toggle:"):
+            task_id = int(data.rsplit(":", maxsplit=1)[1])
+            task = self.database.get_task(task_id)
+            if task is not None:
+                self.database.update_task(task.id, schedule_enabled=not task.schedule_enabled)
+                await self._refresh_runtime()
+                await self.runtime.reconcile_schedule()
+            await self._show_task_detail(event, task_id, notice="Status schedule task diperbarui.")
+            return
+        if data.startswith("sched:toggle:"):
+            _, _, task_id_raw, page_raw = data.split(":")
+            task_id = int(task_id_raw)
+            page = int(page_raw)
+            task = self.database.get_task(task_id)
+            if task is not None:
+                self.database.update_task(task.id, schedule_enabled=not task.schedule_enabled)
+                await self._refresh_runtime()
+                await self.runtime.reconcile_schedule()
+            await self._show_schedule_page(event, page, notice="Status schedule task diperbarui.")
+            return
         if data.startswith("task:time:"):
             task_id = int(data.rsplit(":", maxsplit=1)[1])
             self.prompts[event.sender_id] = PromptState(kind="task_time", target_id=task_id, return_view=f"task:{task_id}")
             await event.answer("Kirim HH:MM atau 'off' untuk menghapus jadwal.", alert=True)
+            return
+        if data.startswith("sched:time:"):
+            _, _, task_id_raw, page_raw = data.split(":")
+            task_id = int(task_id_raw)
+            page = int(page_raw)
+            self.prompts[event.sender_id] = PromptState(kind="task_time", target_id=task_id, return_view=f"schedule:{page}")
+            await event.answer("Kirim HH:MM atau 'off' untuk menghapus jadwal.", alert=True)
+            return
+        if data.startswith("task:runner:"):
+            task_id = int(data.rsplit(":", maxsplit=1)[1])
+            self.prompts[event.sender_id] = PromptState(kind="task_runner", target_id=task_id, return_view=f"task:{task_id}")
+            await event.answer("Kirim runner (contoh: bash, node, python3) atau 'auto' / 'off'.", alert=True)
             return
         if data.startswith("task:run:"):
             task_id = int(data.rsplit(":", maxsplit=1)[1])
@@ -226,6 +302,13 @@ class ControllerApp:
             await self.runtime.reconcile_schedule()
             await self._show_task_detail(event, int(task_id_raw), notice="Urutan task diperbarui.")
             return
+        if data.startswith("schedadv:move:"):
+            _, _, task_id_raw, direction, page_raw = data.split(":")
+            self.database.move_task(int(task_id_raw), direction)
+            await self._refresh_runtime()
+            await self.runtime.reconcile_schedule()
+            await self._show_schedule_order_page(event, int(page_raw), notice="Urutan task diperbarui.")
+            return
         if data.startswith("task:sess:"):
             _, _, _, task_id_raw, page_raw = data.split(":")
             await self._show_session_picker(event, int(task_id_raw), int(page_raw))
@@ -242,6 +325,21 @@ class ControllerApp:
             return
         if data.startswith("task:config:"):
             await self._show_task_config(event, int(data.rsplit(":", maxsplit=1)[1]))
+            return
+        if data.startswith("task:edit_command:"):
+            task_id = int(data.rsplit(":", maxsplit=1)[1])
+            self.prompts[event.sender_id] = PromptState(kind="task_edit_command", target_id=task_id, return_view=f"task:{task_id}")
+            await event.answer("Kirim executable utama baru untuk task command ini.", alert=True)
+            return
+        if data.startswith("task:edit_args:"):
+            task_id = int(data.rsplit(":", maxsplit=1)[1])
+            self.prompts[event.sender_id] = PromptState(kind="task_edit_args", target_id=task_id, return_view=f"task:{task_id}")
+            await event.answer("Kirim argumen dipisah dengan | atau 'none' untuk kosong.", alert=True)
+            return
+        if data.startswith("task:edit_workdir:"):
+            task_id = int(data.rsplit(":", maxsplit=1)[1])
+            self.prompts[event.sender_id] = PromptState(kind="task_edit_workdir", target_id=task_id, return_view=f"task:{task_id}")
+            await event.answer("Kirim working directory baru atau 'default' untuk root project.", alert=True)
             return
         if data.startswith("task:config_add:"):
             task_id = int(data.rsplit(":", maxsplit=1)[1])
@@ -331,11 +429,17 @@ class ControllerApp:
 
         message = f"Unauthorized access attempt by user_id={user_id}"
         self.database.add_event(level="WARNING", kind="unauthorized_access", message=message)
-        await self.notify_admins(message)
+        await self.notify_admins(
+            notice(
+                "warning",
+                "Akses tidak diizinkan",
+                [kv("User ID", user_id, code_style=True)],
+            )
+        )
         if isinstance(event, events.CallbackQuery.Event):
             await event.answer("Anda tidak diizinkan memakai bot ini.", alert=True)
         else:
-            await event.reply("Anda tidak diizinkan memakai bot ini.")
+            await self._reply(event, notice("warning", "Anda tidak diizinkan memakai bot ini"))
         return False
 
     async def _handle_prompt(self, event: events.NewMessage.Event, text: str) -> bool:
@@ -357,7 +461,132 @@ class ControllerApp:
                 await self._refresh_runtime()
                 await self.runtime.reconcile_schedule()
                 self.prompts.pop(event.sender_id, None)
-                await event.reply("Jadwal task diperbarui.")
+                await self._reply(event, notice("success", "Jadwal task diperbarui"))
+                await self._open_view(event, state.return_view)
+                return True
+
+            if state.kind == "task_runner":
+                task_id = state.target_id
+                assert task_id is not None
+                normalized = text.strip().lower()
+                if normalized in {"off", "auto", "clear", "none"}:
+                    self.database.update_task(task_id, runner=None)
+                else:
+                    runner_value = text.strip()
+                    if not runner_value:
+                        raise ValueError("Runner tidak boleh kosong.")
+                    self.database.update_task(task_id, runner=runner_value)
+                self.prompts.pop(event.sender_id, None)
+                await self._reply(event, notice("success", "Runner task diperbarui"))
+                await self._open_view(event, state.return_view)
+                return True
+
+            if state.kind == "task_create_name":
+                name = text.strip()
+                if not name:
+                    raise ValueError("Nama task tidak boleh kosong.")
+                payload = json.dumps({"name": name}, ensure_ascii=True)
+                self.prompts[event.sender_id] = PromptState(
+                    kind="task_create_command", target_id=None, return_view="tasks", extra=payload
+                )
+                await self._reply(
+                    event,
+                    notice(
+                        "task",
+                        "Langkah 2: executable utama",
+                        [escape_md("Contoh: python atau C:\\Tools\\myjob.exe")],
+                        hint_text="Kirim nama executable atau path lengkap.",
+                    ),
+                )
+                return True
+
+            if state.kind == "task_create_command":
+                executable = text.strip()
+                if not executable:
+                    raise ValueError("Executable tidak boleh kosong.")
+                payload = json.loads(state.extra or "{}")
+                payload["entry_command"] = executable
+                self.prompts[event.sender_id] = PromptState(
+                    kind="task_create_args",
+                    target_id=None,
+                    return_view="tasks",
+                    extra=json.dumps(payload, ensure_ascii=True),
+                )
+                await self._reply(
+                    event,
+                    notice(
+                        "task",
+                        "Langkah 3: argumen task",
+                        [escape_md("Pisahkan argumen dengan | atau kirim none jika kosong.")],
+                        hint_text="Contoh: `-m | http.server | 8080`",
+                    ),
+                )
+                return True
+
+            if state.kind == "task_create_args":
+                payload = json.loads(state.extra or "{}")
+                payload["entry_args_json"] = self._args_input_to_json(text)
+                self.prompts[event.sender_id] = PromptState(
+                    kind="task_create_workdir",
+                    target_id=None,
+                    return_view="tasks",
+                    extra=json.dumps(payload, ensure_ascii=True),
+                )
+                await self._reply(
+                    event,
+                    notice(
+                        "task",
+                        "Langkah 4: working directory",
+                        [escape_md("Kirim path folder kerja atau default untuk root project.")],
+                        hint_text="Contoh: `tasks` atau `default`",
+                    ),
+                )
+                return True
+
+            if state.kind == "task_create_workdir":
+                payload = json.loads(state.extra or "{}")
+                working_dir = self._normalize_workdir_input(text)
+                task_id = self.database.create_command_task(
+                    name=str(payload["name"]),
+                    entry_command=str(payload["entry_command"]),
+                    entry_args_json=payload.get("entry_args_json"),
+                    working_dir=working_dir,
+                )
+                self.prompts.pop(event.sender_id, None)
+                await self._reply(
+                    event,
+                    notice("success", "Task command berhasil dibuat", [kv("Task", payload["name"], code_style=True)]),
+                )
+                await self._show_task_detail(event, task_id)
+                return True
+
+            if state.kind == "task_edit_command":
+                task_id = state.target_id
+                assert task_id is not None
+                value = text.strip()
+                if not value:
+                    raise ValueError("Executable tidak boleh kosong.")
+                self.database.update_task(task_id, entry_command=value)
+                self.prompts.pop(event.sender_id, None)
+                await self._reply(event, notice("success", "Executable task command diperbarui"))
+                await self._open_view(event, state.return_view)
+                return True
+
+            if state.kind == "task_edit_args":
+                task_id = state.target_id
+                assert task_id is not None
+                self.database.update_task(task_id, entry_args_json=self._args_input_to_json(text))
+                self.prompts.pop(event.sender_id, None)
+                await self._reply(event, notice("success", "Argumen task command diperbarui"))
+                await self._open_view(event, state.return_view)
+                return True
+
+            if state.kind == "task_edit_workdir":
+                task_id = state.target_id
+                assert task_id is not None
+                self.database.update_task(task_id, working_dir=self._normalize_workdir_input(text))
+                self.prompts.pop(event.sender_id, None)
+                await self._reply(event, notice("success", "Working directory task command diperbarui"))
                 await self._open_view(event, state.return_view)
                 return True
 
@@ -373,7 +602,7 @@ class ControllerApp:
                         raise ValueError("Format harus: <api_id> <api_hash> atau 'clear'.")
                     self.database.update_session_profile(session_id, api_id=int(parts[0]), api_hash=parts[1].strip())
                 self.prompts.pop(event.sender_id, None)
-                await event.reply("Credential session diperbarui.")
+                await self._reply(event, notice("success", "Credential session diperbarui"))
                 await self._open_view(event, state.return_view)
                 return True
 
@@ -381,7 +610,10 @@ class ControllerApp:
                 user_id = int(text)
                 self.database.add_allowed_user(user_id)
                 self.prompts.pop(event.sender_id, None)
-                await event.reply(f"User `{user_id}` ditambahkan ke whitelist.")
+                await self._reply(
+                    event,
+                    notice("success", "User ditambahkan ke whitelist", [kv("User ID", user_id, code_style=True)]),
+                )
                 await self._open_view(event, state.return_view)
                 return True
 
@@ -392,7 +624,15 @@ class ControllerApp:
                 self.prompts[event.sender_id] = PromptState(
                     kind="config_add_value", target_id=task_id, return_view=f"config:{task_id}", extra=key
                 )
-                await event.reply(f"Kirim value untuk {key}:")
+                await self._reply(
+                    event,
+                    notice(
+                        "task",
+                        "Value config baru",
+                        [kv("Key", key, code_style=True)],
+                        hint_text="Kirim value apa adanya.",
+                    ),
+                )
                 return True
 
             if state.kind == "config_add_value":
@@ -402,7 +642,10 @@ class ControllerApp:
                 assert key is not None
                 self.database.set_task_config(task_id, key, text.strip())
                 self.prompts.pop(event.sender_id, None)
-                await event.reply(f"Config {key} ditambahkan.")
+                await self._reply(
+                    event,
+                    notice("success", "Config ditambahkan", [kv("Key", key, code_style=True)]),
+                )
                 await self._open_view(event, state.return_view)
                 return True
 
@@ -413,12 +656,15 @@ class ControllerApp:
                 assert key is not None
                 self.database.set_task_config(task_id, key, text.strip())
                 self.prompts.pop(event.sender_id, None)
-                await event.reply(f"Config {key} diperbarui.")
+                await self._reply(
+                    event,
+                    notice("success", "Config diperbarui", [kv("Key", key, code_style=True)]),
+                )
                 await self._open_view(event, state.return_view)
                 return True
 
         except ValueError as exc:
-            await event.reply(f"Input tidak valid: {exc}")
+            await self._reply(event, notice("warning", "Input tidak valid", [escape_md(str(exc))]))
             return True
 
         return False
@@ -456,50 +702,57 @@ class ControllerApp:
         current_slot = winner_for_now(tasks, now)
         upcoming = next_schedule(tasks, now)
 
-        status_icon = "RUNNING" if runtime.status == "running" else runtime.status or "idle"
         if runtime.status == "running":
-            status_icon = f"\u25cf RUNNING"
+            status_icon = status_line("running", "RUNNING")
         elif runtime.status == "restart_pending":
-            status_icon = f"\u21bb RESTARTING"
+            status_icon = status_line("pending", "RESTARTING")
         else:
-            status_icon = f"\u25cb {runtime.status or 'idle'.upper()}"
-
-        lines = ["Pak Gembus Controller", SEPARATOR, ""]
-        lines.append(f"Waktu: {now.strftime('%d %b %Y %H:%M')} WIB")
-        lines.append(f"Status: {status_icon}")
+            idle_kind = "paused" if runtime.scheduler_status == "paused" else "idle"
+            status_icon = status_line(idle_kind, (runtime.status or "idle").upper())
 
         task_label = "-"
         if runtime.active_task_name:
             pid_str = f" (PID {runtime.pid})" if runtime.pid else ""
             task_label = f"{runtime.active_task_name}{pid_str}"
-        lines.append(f"Task: {task_label}")
 
         uptime = self._format_uptime(runtime.started_at)
-        lines.append(f"Uptime: {uptime}")
 
         session_name = "-"
         if runtime.active_task_id:
             active_task = self.database.get_task(runtime.active_task_id)
             if active_task and active_task.session_profile_name:
                 session_name = active_task.session_profile_name
-        lines.append(f"Session: {session_name}")
-        lines.append(f"Restarts: {runtime.restart_count}")
 
-        lines.append(SEPARATOR)
-
-        if upcoming is not None:
-            lines.append(f"Next: {upcoming.task.name} @ {upcoming.scheduled_at.strftime('%H:%M')}")
-        if current_slot is not None:
-            lines.append(f"Slot aktif: {current_slot.task.name}")
-        lines.append(SEPARATOR)
-
-        lines.append(f"Tasks: {len(tasks)} | Sessions: {len(sessions)}")
-        lines.append(f"Error: {runtime.last_error or '-'}")
+        lines = [
+            screen_title(EMOJI["dashboard"], "Pak Gembus Controller"),
+            hint(f"{escape_md(now.strftime('%d %b %Y %H:%M'))} WIB • remote control harian Anda"),
+            "",
+            status_icon,
+            kv("Scheduler", runtime.scheduler_status.upper(), code_style=True),
+            kv("Task aktif", task_label, code_style=True),
+            kv("Uptime", uptime, code_style=True),
+            kv("Session", session_name, code_style=True),
+            kv("Restarts", runtime.restart_count, code_style=True),
+            "",
+            section("Ringkasan Hari Ini", EMOJI["schedule"]),
+            kv(
+                "Next",
+                f"{upcoming.task.name} @ {upcoming.scheduled_at.strftime('%H:%M')}" if upcoming else "-",
+                code_style=True,
+            ),
+            kv("Slot aktif", current_slot.task.name if current_slot else "-", code_style=True),
+            "",
+            section("Ringkasan Sistem", EMOJI["info"]),
+            kv("Tasks", len(tasks), code_style=True),
+            kv("Sessions", len(sessions), code_style=True),
+            kv("Last error", runtime.last_error or "-", code_style=True),
+        ]
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = [
             [Button.inline("\u25b6 Run", b"nav:quickrun"), Button.inline("\u23f9 Stop", b"task:confirm_stop_active"), Button.inline("\U0001f504 Refresh", b"act:refresh")],
+            [Button.inline("Pause Scheduler", b"sched:pause") if runtime.scheduler_status == "active" else Button.inline("Resume Scheduler", b"sched:resume")],
             [Button.inline("Tasks", b"nav:tasks:0"), Button.inline("Schedule", b"nav:sched:0")],
             [Button.inline("Sessions", b"nav:sess:0"), Button.inline("Logs", b"nav:logs"), Button.inline("Users", b"nav:users:0")],
             [Button.inline("Help / Tutorial", b"nav:help")],
@@ -508,10 +761,17 @@ class ControllerApp:
 
     async def _show_quick_run(self, event) -> None:
         tasks = self.database.list_tasks()
-        available = [t for t in tasks if t.available]
-        lines = ["Quick Run", "", "Pilih task untuk dijalankan sekarang:"]
+        available = [t for t in tasks if t.available and t.enabled]
+        lines = [
+            screen_title(EMOJI["run"], "Quick Run"),
+            hint("Pilih task yang ingin dijalankan sekarang."),
+            "",
+        ]
         if not available:
-            lines.append("Belum ada task yang tersedia.")
+            lines.append(notice("warning", "Belum ada task yang siap dijalankan."))
+        else:
+            for task in available[:PAGE_SIZE]:
+                lines.append(f"• {code(task.name)}")
 
         buttons = [[Button.inline(t.name[:45], f"task:run:{t.id}".encode())] for t in available]
         buttons.append([Button.inline("Back", b"nav:home")])
@@ -519,32 +779,16 @@ class ControllerApp:
 
     async def _show_help(self, event) -> None:
         lines = [
-            "Panduan & Tutorial",
-            SEPARATOR,
+            screen_title(EMOJI["info"], "Panduan & Tutorial"),
+            hint("Pilih topik yang ingin Anda baca cepat dari Telegram mobile."),
             "",
-            "Pilih topik:",
-            "",
-            "1. Quick Start",
-            "   Workflow dasar dari nol",
-            "",
-            "2. Task & Schedule",
-            "   Cara mengatur task, jadwal,",
-            "   prioritas, dan auto-restart",
-            "",
-            "3. Session & Credentials",
-            "   Cara setup session dan API key",
-            "",
-            "4. Task Config",
-            "   Parameter task tanpa edit kode",
-            "",
-            "5. Logs & Monitoring",
-            "   Cara baca log dan events",
-            "",
-            "6. Buat Script Baru",
-            "   Aturan dan template",
-            "",
-            "7. Command Cheat Sheet",
-            "   Daftar command dan tombol",
+            f"1. {bold('Quick Start')} — workflow dasar",
+            f"2. {bold('Task & Schedule')} — jadwal dan prioritas",
+            f"3. {bold('Session & Credentials')} — setup koneksi Telegram",
+            f"4. {bold('Task Config')} — parameter task tanpa edit kode",
+            f"5. {bold('Logs & Monitoring')} — log dan event",
+            f"6. {bold('Buat Script Baru')} — aturan dan template",
+            f"7. {bold('Command Cheat Sheet')} — command cepat",
         ]
         buttons = [
             [Button.inline("1. Quick Start", b"help:page:1")],
@@ -564,7 +808,7 @@ class ControllerApp:
             await self._show_help(event)
             return
         title, content, extra_buttons = pages[page - 1]
-        lines = [title, SEPARATOR, ""] + content
+        lines = [screen_title(EMOJI["info"], title), ""] + content
 
         buttons = []
         if page > 1:
@@ -628,11 +872,20 @@ class ControllerApp:
                     "  - Hanya 1 task aktif pada satu waktu",
                     "  - Task berjalan sampai digantikan",
                     "  - Setiap task punya 1 jam mulai harian",
+                    "  - Task bisa berupa script Python, bash,",
+                    "    atau executable lainnya",
                     "",
                     "SET JADWAL:",
                     "  - Buka task > Set Time",
                     "  - Kirim format HH:MM (contoh: 08:00)",
                     "  - Kirim 'off' untuk hapus jadwal",
+                    "",
+                    "SET RUNNER:",
+                    "  - Buka task > Set Runner",
+                    "  - Kirim: bash, node, python3, dll",
+                    "  - Kirim 'auto' untuk auto-detect",
+                    "  - Kirim 'off' untuk jalankan langsung",
+                    "  - Default: auto-detect dari extension",
                     "",
                     "PRIORITAS (ORDER):",
                     "  - Jika 2 task di jam yang sama,",
@@ -654,6 +907,11 @@ class ControllerApp:
                     "  - Tekan Stop di dashboard/task detail",
                     "  - Ada konfirmasi sebelum stop",
                     "  - /stop: via command",
+                    "",
+                    "SCHEDULER GLOBAL:",
+                    "  - Pause Scheduler: stop takeover jadwal",
+                    "  - Resume Scheduler: takeover aktif lagi",
+                    "  - /pause dan /resume juga tersedia",
                 ],
                 [],
             ),
@@ -814,6 +1072,8 @@ class ControllerApp:
                     "  /stop        = Stop task aktif",
                     "  /run <nama>  = Jalankan task",
                     "  /refresh     = Scan folder ulang",
+                    "  /pause       = Pause scheduler",
+                    "  /resume      = Resume scheduler",
                     "  /cancel      = Batalkan prompt",
                     f"  {S}",
                     "",
@@ -854,9 +1114,9 @@ class ControllerApp:
         uptime = self._format_uptime(runtime.started_at)
 
         lines = [
-            "Konfirmasi", "",
-            f"Hentikan task {task_name}?",
-            f"Uptime: {uptime}",
+            screen_title(EMOJI["stop"], "Konfirmasi Stop"),
+            escape_md(f"Hentikan task {task_name}?"),
+            kv("Uptime", uptime, code_style=True),
         ]
 
         buttons = [
@@ -867,19 +1127,31 @@ class ControllerApp:
     async def _show_tasks_page(self, event, page: int, notice: str | None = None) -> None:
         tasks = self.database.list_tasks()
         chunk, page, total_pages = self._paginate(tasks, page)
-        lines = ["Tasks", ""]
+        lines = [
+            screen_title(EMOJI["task"], "Daftar Task"),
+            hint("Buka task untuk kontrol lengkap atau buat task command baru."),
+            "",
+        ]
         for task in chunk:
             enabled = "ON" if task.enabled else "OFF"
             available = "OK" if task.available else "MISSING"
             schedule = task.daily_time or "-"
-            lines.append(f"[{task.id}] {task.name} | {enabled} | {available} | {schedule}")
+            schedule_state = "SCHED" if task.schedule_enabled else "MANUAL"
+            runner = task.runner or "auto"
+            task_type = "CMD" if task.task_type == "command" else "FILE"
+            source = task.entry_command if task.task_type == "command" else runner
+            lines.append(
+                f"{code(task.name)} • {escape_md(task_type)} • {escape_md(enabled)}/{escape_md(available)} • "
+                f"{escape_md(schedule_state)} • {code(schedule)} • {code(source or '-')}"
+            )
         if not chunk:
-            lines.append("Belum ada task di folder tasks/.")
+            lines.append(notice("warning", "Belum ada task di folder `tasks/`."))
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = [[Button.inline(self._short_task_label(task), f"task:view:{task.id}".encode())] for task in chunk]
         buttons.extend(self._pager_buttons("nav:tasks", page, total_pages))
+        buttons.append([Button.inline("+ New Command Task", b"task:new_command")])
         buttons.append([Button.inline("Back", b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
@@ -895,29 +1167,37 @@ class ControllerApp:
 
         configs = self.database.list_task_configs(task.id)
 
-        lines = ["Task Detail", ""]
-        lines.append(f"Nama: {task.name}")
-        lines.append(f"Path: {task.relative_path}")
-        lines.append(f"Enabled: {'ya' if task.enabled else 'tidak'}")
-        lines.append(f"Available: {'ya' if task.available else 'tidak'}")
-        lines.append(f"Jadwal harian: {task.daily_time or '-'}")
-        lines.append(f"Order index: {task.order_index}")
-        lines.append(f"Session profile: {task.session_profile_name or '-'}")
-        lines.append(f"Auto restart: {'ya' if task.auto_restart else 'tidak'}")
-        lines.append(f"Sedang aktif: {active_marker}")
+        lines = [screen_title(EMOJI["task"], "Task Detail"), ""]
+        lines.append(kv("Nama", task.name, code_style=True))
+        lines.append(kv("Tipe", "command" if task.task_type == "command" else "discovered_file", code_style=True))
+        if task.task_type == "command":
+            lines.append(kv("Command", task.entry_command or "-", code_style=True))
+            lines.append(kv("Args", self._format_args_json(task.entry_args_json), code_style=True))
+            lines.append(kv("Working dir", task.working_dir or str(self.settings.base_dir), code_style=True))
+        else:
+            lines.append(kv("Path", task.relative_path, code_style=True))
+        lines.append(kv("Enabled", "ya" if task.enabled else "tidak", code_style=True))
+        lines.append(kv("Available", "ya" if task.available else "tidak", code_style=True))
+        lines.append(kv("Jadwal harian", task.daily_time or "-", code_style=True))
+        lines.append(kv("Schedule aktif", "ya" if task.schedule_enabled else "tidak", code_style=True))
+        if task.task_type == "discovered_file":
+            lines.append(kv("Runner", task.runner or "auto", code_style=True))
+        lines.append(kv("Order index", task.order_index, code_style=True))
+        lines.append(kv("Session profile", task.session_profile_name or "-", code_style=True))
+        lines.append(kv("Auto restart", "ya" if task.auto_restart else "tidak", code_style=True))
+        lines.append(kv("Sedang aktif", active_marker, code_style=True))
         if runtime.active_task_id == task.id:
-            lines.append(f"Uptime: {uptime}")
-        lines.append(SEPARATOR)
-        lines.append(f"Last run: {self._format_maybe_dt(task.last_run_at)}")
-        lines.append(f"Last exit code: {task.last_exit_code if task.last_exit_code is not None else '-'}")
-        lines.append(f"Total restarts: {task.total_restarts or 0}")
+            lines.append(kv("Uptime", uptime, code_style=True))
+        lines.extend(["", section("Riwayat", EMOJI["info"])])
+        lines.append(kv("Last run", self._format_maybe_dt(task.last_run_at), code_style=True))
+        lines.append(kv("Last exit code", task.last_exit_code if task.last_exit_code is not None else "-", code_style=True))
+        lines.append(kv("Total restarts", task.total_restarts or 0, code_style=True))
         if configs:
-            lines.append(SEPARATOR)
-            lines.append("Config:")
+            lines.extend(["", section("Config", EMOJI["task"])])
             for cfg in configs:
-                lines.append(f"  {cfg.key}: {cfg.value}")
+                lines.append(kv(cfg.key, cfg.value, code_style=True))
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = [
             [
@@ -926,6 +1206,7 @@ class ControllerApp:
             ],
             [
                 Button.inline("Set Time", f"task:time:{task.id}".encode()),
+                Button.inline("Schedule ON/OFF", f"task:schedule_toggle:{task.id}".encode()),
                 Button.inline("Pick Session", f"task:sess:{task.id}:0".encode()),
             ],
             [
@@ -942,6 +1223,17 @@ class ControllerApp:
             ],
             [Button.inline("Back", b"nav:tasks:0"), Button.inline("Help", b"help:page:2")],
         ]
+        if task.task_type == "command":
+            buttons.insert(
+                2,
+                [
+                    Button.inline("Set Command", f"task:edit_command:{task.id}".encode()),
+                    Button.inline("Set Args", f"task:edit_args:{task.id}".encode()),
+                    Button.inline("Set Workdir", f"task:edit_workdir:{task.id}".encode()),
+                ],
+            )
+        else:
+            buttons[1].append(Button.inline("Set Runner", f"task:runner:{task.id}".encode()))
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_task_config(self, event, task_id: int, notice: str | None = None) -> None:
@@ -951,14 +1243,14 @@ class ControllerApp:
             return
 
         configs = self.database.list_task_configs(task.id)
-        lines = [f"Config: {task.name}", ""]
+        lines = [screen_title(EMOJI["task"], "Task Config"), kv("Task", task.name, code_style=True), ""]
         if configs:
             for cfg in configs:
-                lines.append(f"{cfg.key} = {cfg.value}")
+                lines.append(kv(cfg.key, cfg.value, code_style=True))
         else:
-            lines.append("Belum ada config.")
+            lines.append(notice("info", "Belum ada config untuk task ini."))
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = []
         for cfg in configs:
@@ -970,69 +1262,120 @@ class ControllerApp:
 
     async def _show_schedule_page(self, event, page: int, notice: str | None = None) -> None:
         tasks = self.database.list_tasks()
-        scheduled = self.database.list_schedule_tasks()
+        scheduled = [
+            task
+            for task in tasks
+            if task.daily_time
+        ]
+        scheduled.sort(key=lambda item: (item.daily_time or "", item.order_index, item.name))
         chunk, page, total_pages = self._paginate(scheduled, page)
 
         now = datetime.now(self.settings.timezone)
         runtime = self.runtime.runtime_state()
+        current_slot = winner_for_now(tasks, now)
+        upcoming = next_schedule(tasks, now)
 
-        lines = [f"Schedule Hari Ini ({now.strftime('%d %b %Y')})", SEPARATOR, ""]
+        lines = [
+            screen_title(EMOJI["schedule"], "Schedule Hari Ini"),
+            hint(f"{escape_md(now.strftime('%d %b %Y'))} • ubah jadwal dalam beberapa tap"),
+            "",
+            kv("Scheduler", runtime.scheduler_status.upper(), code_style=True),
+            kv("Current", current_slot.task.name if current_slot else "-", code_style=True),
+            kv(
+                "Next",
+                f"{upcoming.task.name} @ {upcoming.scheduled_at.strftime('%H:%M')}" if upcoming else "-",
+                code_style=True,
+            ),
+            "",
+            section("Aksi Cepat", EMOJI["schedule"]),
+            escape_md("Tap task untuk ubah jadwal dengan cepat:"),
+            "",
+        ]
+
+        if chunk:
+            now_time_str = now.strftime("%H:%M")
+            for task in chunk:
+                icon = self._schedule_icon(task, runtime=runtime, current_slot=current_slot, now_time_str=now_time_str)
+                status = self._schedule_status_label(task, runtime=runtime)
+                lines.append(f"{icon} {code(task.daily_time or '--:--')} {code(task.name)} [{escape_md(status)}]")
+        else:
+            lines.append(notice("warning", "Belum ada task yang punya jadwal."))
 
         all_lines = schedule_lines(tasks)
-        if all_lines:
-            for line in all_lines:
+        skipped_lines = [line for line in all_lines if "skipped:" in line]
+        if skipped_lines:
+            lines.append("")
+            lines.append(section("Bentrok Prioritas", EMOJI["warning"]))
+            for line in skipped_lines[:3]:
                 time_part = line.split("->")[0].strip() if "->" in line else ""
-                task_name = line.split("->")[1].strip().split("|")[0].strip() if "->" in line else ""
-
-                if runtime.active_task_name and task_name == runtime.active_task_name:
-                    lines.append(f"\u2705 {time_part}  {task_name}  \u2190 RUNNING")
-                elif time_part:
-                    now_time_str = now.strftime("%H:%M")
-                    if time_part <= now_time_str:
-                        lines.append(f"\u23f3 {time_part}  {task_name}")
-                    else:
-                        lines.append(f"\U0001f319 {time_part}  {task_name}")
-
-                if "skipped:" in line:
-                    skipped_part = line.split("skipped:")[1].strip()
-                    lines.append(f"! {time_part}  {skipped_part} (skipped)")
-        else:
-            lines.append("Belum ada task terjadwal.")
-
-        upcoming = next_schedule(tasks, now)
-        lines.append(SEPARATOR)
-        if upcoming:
-            lines.append(f"Next: {upcoming.task.name} @ {upcoming.scheduled_at.strftime('%H:%M')}")
+                skipped_part = line.split("skipped:")[1].strip()
+                lines.append(f"⚠️ {code(time_part)} {escape_md(skipped_part)}")
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = []
         for task in chunk:
             buttons.append(
                 [
-                    Button.inline(f"{task.daily_time or '-'} {task.name}"[:45], f"task:view:{task.id}".encode()),
-                    Button.inline("Up", f"task:move:{task.id}:up".encode()),
-                    Button.inline("Down", f"task:move:{task.id}:down".encode()),
+                    Button.inline("Open", f"task:view:{task.id}".encode()),
+                    Button.inline("Set Time", f"sched:time:{task.id}:{page}".encode()),
+                    Button.inline("OFF" if task.schedule_enabled else "ON", f"sched:toggle:{task.id}:{page}".encode()),
                 ]
             )
         buttons.extend(self._pager_buttons("nav:sched", page, total_pages))
+        buttons.append(
+            [
+                Button.inline("Pause Scheduler", b"sched:pause")
+                if runtime.scheduler_status == "active"
+                else Button.inline("Resume Scheduler", b"sched:resume"),
+                Button.inline("Advanced Order", f"nav:schedadv:{page}".encode()),
+            ]
+        )
         buttons.append([Button.inline("Back", b"nav:home")])
+        await self._render(event, "\n".join(lines), buttons)
+
+    async def _show_schedule_order_page(self, event, page: int, notice: str | None = None) -> None:
+        tasks = [task for task in self.database.list_tasks() if task.daily_time]
+        tasks.sort(key=lambda item: (item.order_index, item.daily_time or "", item.name))
+        chunk, page, total_pages = self._paginate(tasks, page)
+
+        lines = [
+            screen_title(EMOJI["advanced"], "Advanced Order"),
+            hint("Halaman ini khusus untuk mengubah prioritas bentrok schedule."),
+            "",
+        ]
+        if chunk:
+            for task in chunk:
+                lines.append(f"[{code(task.order_index)}] {code(task.daily_time or '--:--')} {code(task.name)} ({escape_md('ON' if task.schedule_enabled else 'OFF')})")
+        else:
+            lines.append(notice("warning", "Belum ada task yang punya jadwal."))
+        if notice:
+            lines.extend(["", self._info_notice(notice)])
+
+        buttons = []
+        for task in chunk:
+            buttons.append(
+                [
+                    Button.inline(f"{task.daily_time or '--:--'} {task.name}"[:36], f"task:view:{task.id}".encode()),
+                    Button.inline("Up", f"schedadv:move:{task.id}:up:{page}".encode()),
+                    Button.inline("Down", f"schedadv:move:{task.id}:down:{page}".encode()),
+                ]
+            )
+        buttons.extend(self._pager_buttons("nav:schedadv", page, total_pages))
+        buttons.append([Button.inline("Back to Schedule", f"nav:sched:{page}".encode())])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_sessions_page(self, event, page: int, notice: str | None = None) -> None:
         sessions = self.database.list_session_profiles()
         chunk, page, total_pages = self._paginate(sessions, page)
-        lines = ["Sessions", ""]
+        lines = [screen_title(EMOJI["session"], "Sessions"), ""]
         for profile in chunk:
             cred = "ready" if profile.api_id and profile.api_hash else "missing creds"
-            lines.append(
-                f"[{profile.id}] {profile.name} | {'ON' if profile.active else 'OFF'} | "
-                f"{'OK' if profile.available else 'MISSING'} | {cred}"
-            )
+            lines.append(f"{code(profile.name)} • {escape_md('ON' if profile.active else 'OFF')} • {escape_md('OK' if profile.available else 'MISSING')} • {escape_md(cred)}")
         if not chunk:
-            lines.append("Belum ada file .session di folder sessions/.")
+            lines.append(notice("warning", "Belum ada file `.session` di folder sessions/."))
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = [[Button.inline(profile.name[:45], f"sess:view:{profile.id}".encode())] for profile in chunk]
         buttons.extend(self._pager_buttons("nav:sess", page, total_pages))
@@ -1045,15 +1388,15 @@ class ControllerApp:
             await self._show_sessions_page(event, 0, notice="Session profile tidak ditemukan.")
             return
 
-        lines = ["Session Detail", ""]
-        lines.append(f"Nama: {profile.name}")
-        lines.append(f"Path: {profile.relative_path}")
-        lines.append(f"Active: {'ya' if profile.active else 'tidak'}")
-        lines.append(f"Available: {'ya' if profile.available else 'tidak'}")
-        lines.append(f"API ID: {profile.api_id or '-'}")
-        lines.append(f"API Hash: {'configured' if profile.api_hash else '-'}")
+        lines = [screen_title(EMOJI["session"], "Session Detail"), ""]
+        lines.append(kv("Nama", profile.name, code_style=True))
+        lines.append(kv("Path", profile.relative_path, code_style=True))
+        lines.append(kv("Active", "ya" if profile.active else "tidak", code_style=True))
+        lines.append(kv("Available", "ya" if profile.available else "tidak", code_style=True))
+        lines.append(kv("API ID", profile.api_id or "-", code_style=True))
+        lines.append(kv("API Hash", "configured" if profile.api_hash else "-", code_style=True))
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = [
             [
@@ -1072,12 +1415,9 @@ class ControllerApp:
 
         sessions = self.database.list_session_profiles()
         chunk, page, total_pages = self._paginate(sessions, page)
-        lines = ["Pilih Session", "", f"Task: {task.name}"]
+        lines = [screen_title(EMOJI["session"], "Pilih Session"), kv("Task", task.name, code_style=True), ""]
         for profile in chunk:
-            lines.append(
-                f"[{profile.id}] {profile.name} | {'ON' if profile.active else 'OFF'} | "
-                f"{'OK' if profile.available else 'MISSING'}"
-            )
+            lines.append(f"{code(profile.name)} • {escape_md('ON' if profile.active else 'OFF')} • {escape_md('OK' if profile.available else 'MISSING')}")
 
         buttons = [[Button.inline(profile.name[:45], f"task:setsess:{task.id}:{profile.id}".encode())] for profile in chunk]
         buttons.append([Button.inline("Clear Session", f"task:clearsess:{task.id}".encode())])
@@ -1088,13 +1428,13 @@ class ControllerApp:
     async def _show_users_page(self, event, page: int, notice: str | None = None) -> None:
         users = self.database.list_allowed_users()
         chunk, page, total_pages = self._paginate(users, page)
-        lines = ["Users", ""]
+        lines = [screen_title(EMOJI["user"], "Users"), ""]
         for user_id in chunk:
-            lines.append(str(user_id))
+            lines.append(code(user_id))
         if not chunk:
-            lines.append("Whitelist kosong.")
+            lines.append(notice("warning", "Whitelist kosong."))
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend(["", self._info_notice(notice)])
 
         buttons = [[Button.inline(f"Remove {user_id}", f"user:del:{user_id}".encode())] for user_id in chunk]
         buttons.append([Button.inline("Add User", b"user:add")])
@@ -1103,9 +1443,13 @@ class ControllerApp:
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_logs_page(self, event, notice: str | None = None) -> None:
-        lines = ["Logs", "", "Pilih log yang ingin dilihat:"]
+        lines = [
+            screen_title(EMOJI["log"], "Logs & Monitoring"),
+            hint("Pilih log atau event yang ingin dilihat."),
+            "",
+        ]
         if notice:
-            lines.extend(["", f"Info: {notice}"])
+            lines.extend([self._info_notice(notice), ""])
 
         buttons = [[Button.inline("Controller Log", b"log:controller")]]
 
@@ -1134,15 +1478,15 @@ class ControllerApp:
         records = self.database.list_events(limit=EVENT_PAGE_SIZE, level=level_filter, offset=offset)
 
         title = f"Events ({level_filter or 'semua'})"
-        lines = [title, ""]
+        lines = [screen_title(EMOJI["log"], title), ""]
         for record in records:
             short_time = record.created_at[5:16] if len(record.created_at) >= 16 else record.created_at
             msg_preview = record.message[:80]
-            lines.append(f"[{record.id}] {short_time} {record.level} {record.kind}")
-            lines.append(f"      {msg_preview}")
+            lines.append(f"{code(record.id)} {code(short_time)} {escape_md(record.level)} {escape_md(record.kind)}")
+            lines.append(f"  {escape_md(msg_preview)}")
         if not records:
-            lines.append("Tidak ada events.")
-        lines.append(f"\nHalaman {page + 1}/{total_pages} ({total} total)")
+            lines.append(notice("info", "Tidak ada events."))
+        lines.extend(["", kv("Halaman", f"{page + 1}/{total_pages} ({total} total)", code_style=True)])
 
         buttons = []
         if level_filter:
@@ -1163,7 +1507,7 @@ class ControllerApp:
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_log_blob(self, event, *, title: str, body: str, task_id: int, lines: int) -> None:
-        log_lines = [title, "", body or "(kosong)"]
+        log_lines = [screen_title(EMOJI["log"], title), "", escape_md(body or "(kosong)")]
 
         other_lines = [30, 50, 100]
         line_buttons = []
@@ -1179,13 +1523,16 @@ class ControllerApp:
         await self._render(event, "\n".join(log_lines), buttons)
 
     async def _show_text_blob(self, event, *, title: str, body: str, back_view: str) -> None:
-        lines = [title, "", body or "(kosong)"]
+        lines = [screen_title(EMOJI["info"], title), "", escape_md(body or "(kosong)")]
         buttons = [[Button.inline("Back", self._view_to_back_button(back_view))]]
         await self._render(event, "\n".join(lines), buttons)
 
     async def _open_view(self, event, view: str) -> None:
         if view == "home":
             await self._show_dashboard(event)
+            return
+        if view.startswith("schedule:"):
+            await self._show_schedule_page(event, int(view.split(":", maxsplit=1)[1]))
             return
         if view == "users":
             await self._show_users_page(event, 0)
@@ -1208,9 +1555,17 @@ class ControllerApp:
         if isinstance(event, events.CallbackQuery.Event):
             await event.answer()
             with suppress(MessageNotModifiedError):
-                await event.edit(text, buttons=buttons)
+                await event.edit(text, buttons=buttons, parse_mode=MARKDOWN_PARSE_MODE)
             return
-        await event.reply(text, buttons=buttons)
+        await event.reply(text, buttons=buttons, parse_mode=MARKDOWN_PARSE_MODE)
+
+    async def _reply(self, event, text: str) -> None:
+        await event.reply(text, parse_mode=MARKDOWN_PARSE_MODE)
+
+    def _info_notice(self, text: str) -> str:
+        if text.startswith(tuple(EMOJI.values())):
+            return text
+        return notice("info", "Info", [escape_md(text)])
 
     def _paginate(self, items: list, page: int) -> tuple[list, int, int]:
         total_pages = max((len(items) - 1) // PAGE_SIZE + 1, 1)
@@ -1248,6 +1603,8 @@ class ControllerApp:
     def _view_to_back_button(self, view: str) -> bytes:
         if view == "logs":
             return b"nav:logs"
+        if view.startswith("schedule:"):
+            return f"nav:sched:{view.split(':', maxsplit=1)[1]}".encode()
         if view.startswith("task:"):
             return f"task:view:{view.split(':', maxsplit=1)[1]}".encode()
         if view.startswith("sess:"):
@@ -1256,10 +1613,68 @@ class ControllerApp:
             return b"nav:users:0"
         return b"nav:home"
 
+    def _schedule_icon(
+        self,
+        task: TaskRecord,
+        *,
+        runtime,
+        current_slot,
+        now_time_str: str,
+    ) -> str:
+        if runtime.active_task_id == task.id:
+            return "\u2705"
+        if not task.schedule_enabled:
+            return "\u23f8"
+        if not task.enabled or not task.available:
+            return "\u26a0"
+        if current_slot and current_slot.task.id == task.id:
+            return "\u25b6"
+        if (task.daily_time or "99:99") <= now_time_str:
+            return "\u23f3"
+        return "\U0001f319"
+
+    @staticmethod
+    def _schedule_status_label(task: TaskRecord, *, runtime) -> str:
+        if runtime.active_task_id == task.id:
+            return "RUNNING"
+        if not task.enabled:
+            return "DISABLED"
+        if not task.available:
+            return "MISSING"
+        if not task.schedule_enabled:
+            return "PAUSED"
+        return "READY"
+
     def _short_task_label(self, task: TaskRecord) -> str:
         status = "ON" if task.enabled else "OFF"
         schedule = task.daily_time or "--:--"
-        return f"{status} {schedule} {task.name}"[:50]
+        task_type = "CMD" if task.task_type == "command" else "FILE"
+        return f"{task_type} {status} {schedule} {task.name}"[:50]
+
+    @staticmethod
+    def _args_input_to_json(raw: str) -> str:
+        value = raw.strip()
+        if not value or value.lower() in {"none", "off", "clear", "empty"}:
+            return "[]"
+        parts = [part.strip() for part in value.split("|")]
+        args = [part for part in parts if part]
+        return json.dumps(args, ensure_ascii=True)
+
+    def _normalize_workdir_input(self, raw: str) -> str | None:
+        value = raw.strip()
+        if not value or value.lower() in {"default", "root", "none", "clear"}:
+            return None
+        return value
+
+    @staticmethod
+    def _format_args_json(raw: str | None) -> str:
+        if not raw:
+            return "[]"
+        with suppress(Exception):
+            decoded = json.loads(raw)
+            if isinstance(decoded, list):
+                return " | ".join(str(item) for item in decoded) if decoded else "[]"
+        return raw
 
     def _format_maybe_dt(self, raw: str | None) -> str:
         if not raw:

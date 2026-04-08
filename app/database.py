@@ -54,12 +54,17 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT NOT NULL UNIQUE,
                     relative_path TEXT NOT NULL UNIQUE,
+                    task_type TEXT NOT NULL DEFAULT 'discovered_file',
                     enabled INTEGER NOT NULL DEFAULT 0,
                     available INTEGER NOT NULL DEFAULT 1,
                     daily_time TEXT,
+                    schedule_enabled INTEGER NOT NULL DEFAULT 1,
                     order_index INTEGER NOT NULL DEFAULT 0,
                     session_profile_id INTEGER,
                     auto_restart INTEGER NOT NULL DEFAULT 1,
+                    entry_command TEXT,
+                    entry_args_json TEXT,
+                    working_dir TEXT,
                     last_seen_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -80,6 +85,7 @@ class Database:
                     next_schedule_at TEXT,
                     next_schedule_task_id INTEGER,
                     next_schedule_task_name TEXT,
+                    scheduler_status TEXT NOT NULL DEFAULT 'active',
                     updated_at TEXT NOT NULL
                 );
 
@@ -120,9 +126,10 @@ class Database:
                     next_schedule_at,
                     next_schedule_task_id,
                     next_schedule_task_name,
+                    scheduler_status,
                     updated_at
                 )
-                VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL, 'idle', 0, NULL, NULL, NULL, NULL, ?)
+                VALUES (1, NULL, NULL, NULL, NULL, NULL, NULL, 'idle', 0, NULL, NULL, NULL, NULL, 'active', ?)
                 ON CONFLICT(singleton_id) DO NOTHING
                 """,
                 (self._utcnow(),),
@@ -134,6 +141,12 @@ class Database:
             ("last_run_at", "TEXT", "NULL"),
             ("last_exit_code", "INTEGER", "NULL"),
             ("total_restarts", "INTEGER", "0"),
+            ("runner", "TEXT", "NULL"),
+            ("task_type", "TEXT", "'discovered_file'"),
+            ("schedule_enabled", "INTEGER", "1"),
+            ("entry_command", "TEXT", "NULL"),
+            ("entry_args_json", "TEXT", "NULL"),
+            ("working_dir", "TEXT", "NULL"),
         ]:
             try:
                 self._connection.execute(
@@ -141,6 +154,12 @@ class Database:
                 )
             except sqlite3.OperationalError:
                 pass
+        try:
+            self._connection.execute(
+                "ALTER TABLE runtime_state ADD COLUMN scheduler_status TEXT DEFAULT 'active'"
+            )
+        except sqlite3.OperationalError:
+            pass
 
     @staticmethod
     def _utcnow() -> str:
@@ -178,9 +197,13 @@ class Database:
 
         with self._lock, self._connection:
             rows = self._connection.execute(
-                "SELECT id, relative_path FROM tasks ORDER BY order_index ASC, id ASC"
+                "SELECT id, relative_path, task_type FROM tasks ORDER BY order_index ASC, id ASC"
             ).fetchall()
-            existing = {row["relative_path"]: row for row in rows}
+            existing = {
+                row["relative_path"]: row
+                for row in rows
+                if (row["task_type"] if "task_type" in row.keys() else "discovered_file") == "discovered_file"
+            }
             max_order = self._connection.execute(
                 "SELECT COALESCE(MAX(order_index), 0) AS max_order FROM tasks"
             ).fetchone()["max_order"]
@@ -190,7 +213,7 @@ class Database:
                     self._connection.execute(
                         """
                         UPDATE tasks
-                        SET available = 1, last_seen_at = ?, updated_at = ?, name = ?
+                        SET available = 1, last_seen_at = ?, updated_at = ?, name = ?, task_type = 'discovered_file'
                         WHERE relative_path = ?
                         """,
                         (now, now, relative_path, relative_path),
@@ -202,17 +225,22 @@ class Database:
                         INSERT INTO tasks (
                             name,
                             relative_path,
+                            task_type,
                             enabled,
                             available,
                             daily_time,
+                            schedule_enabled,
                             order_index,
                             session_profile_id,
                             auto_restart,
+                            entry_command,
+                            entry_args_json,
+                            working_dir,
                             last_seen_at,
                             created_at,
                             updated_at
                         )
-                        VALUES (?, ?, 0, 1, NULL, ?, NULL, 1, ?, ?, ?)
+                        VALUES (?, ?, 'discovered_file', 0, 1, NULL, 1, ?, NULL, 1, NULL, NULL, NULL, ?, ?, ?)
                         """,
                         (relative_path, relative_path, max_order, now, now, now),
                     )
@@ -291,7 +319,7 @@ class Database:
                 SELECT t.*, s.name AS session_profile_name
                 FROM tasks AS t
                 LEFT JOIN session_profiles AS s ON s.id = t.session_profile_id
-                WHERE t.enabled = 1 AND t.available = 1 AND t.daily_time IS NOT NULL
+                WHERE t.enabled = 1 AND t.available = 1 AND t.schedule_enabled = 1 AND t.daily_time IS NOT NULL
                 ORDER BY t.daily_time ASC, t.order_index ASC, t.name ASC
                 """
             ).fetchall()
@@ -338,6 +366,12 @@ class Database:
             "last_run_at",
             "last_exit_code",
             "total_restarts",
+            "runner",
+            "task_type",
+            "schedule_enabled",
+            "entry_command",
+            "entry_args_json",
+            "working_dir",
         }
         for key in fields:
             if key not in allowed_fields:
@@ -374,6 +408,46 @@ class Database:
                     "UPDATE tasks SET order_index = ?, updated_at = ? WHERE id = ?",
                     (order_index, self._utcnow(), current_id),
                 )
+
+    def create_command_task(
+        self,
+        *,
+        name: str,
+        entry_command: str,
+        entry_args_json: str | None = None,
+        working_dir: str | None = None,
+    ) -> int:
+        now = self._utcnow()
+        synthetic_path = f"__command__/{name}"
+        with self._lock, self._connection:
+            max_order = self._connection.execute(
+                "SELECT COALESCE(MAX(order_index), 0) AS max_order FROM tasks"
+            ).fetchone()["max_order"]
+            cursor = self._connection.execute(
+                """
+                INSERT INTO tasks (
+                    name,
+                    relative_path,
+                    task_type,
+                    enabled,
+                    available,
+                    daily_time,
+                    schedule_enabled,
+                    order_index,
+                    session_profile_id,
+                    auto_restart,
+                    entry_command,
+                    entry_args_json,
+                    working_dir,
+                    last_seen_at,
+                    created_at,
+                    updated_at
+                )
+                VALUES (?, ?, 'command', 1, 1, NULL, 1, ?, NULL, 1, ?, ?, ?, ?, ?, ?)
+                """,
+                (name, synthetic_path, int(max_order) + 1, entry_command, entry_args_json, working_dir, now, now, now),
+            )
+            return int(cursor.lastrowid)
 
     def list_session_profiles(self) -> list[SessionProfile]:
         with self._lock:
@@ -421,6 +495,7 @@ class Database:
                 next_schedule_at=None,
                 next_schedule_task_id=None,
                 next_schedule_task_name=None,
+                scheduler_status="active",
                 updated_at=self._utcnow(),
             )
         return self._runtime_from_row(row)
@@ -440,8 +515,10 @@ class Database:
         next_schedule_at: str | None,
         next_schedule_task_id: int | None,
         next_schedule_task_name: str | None,
+        scheduler_status: str | None = None,
     ) -> None:
         updated_at = self._utcnow()
+        current_status = scheduler_status or self.get_scheduler_status()
         with self._lock, self._connection:
             self._connection.execute(
                 """
@@ -459,6 +536,7 @@ class Database:
                     next_schedule_at = ?,
                     next_schedule_task_id = ?,
                     next_schedule_task_name = ?,
+                    scheduler_status = ?,
                     updated_at = ?
                 WHERE singleton_id = 1
                 """,
@@ -475,6 +553,7 @@ class Database:
                     next_schedule_at,
                     next_schedule_task_id,
                     next_schedule_task_name,
+                    current_status,
                     updated_at,
                 ),
             )
@@ -493,7 +572,23 @@ class Database:
             next_schedule_at=None,
             next_schedule_task_id=None,
             next_schedule_task_name=None,
+            scheduler_status=self.get_scheduler_status(),
         )
+
+    def get_scheduler_status(self) -> str:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT scheduler_status FROM runtime_state WHERE singleton_id = 1"
+            ).fetchone()
+        value = row["scheduler_status"] if row and "scheduler_status" in row.keys() else "active"
+        return str(value or "active")
+
+    def set_scheduler_status(self, status: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "UPDATE runtime_state SET scheduler_status = ?, updated_at = ? WHERE singleton_id = 1",
+                (status, self._utcnow()),
+            )
 
     def add_event(
         self,
@@ -609,10 +704,12 @@ class Database:
         return TaskRecord(
             id=int(row["id"]),
             name=str(row["name"]),
-            relative_path=str(row["relative_path"]),
+            relative_path=str(row["relative_path"] or ""),
+            task_type=str(row["task_type"]) if "task_type" in row.keys() and row["task_type"] else "discovered_file",
             enabled=bool(row["enabled"]),
             available=bool(row["available"]),
             daily_time=row["daily_time"],
+            schedule_enabled=bool(row["schedule_enabled"]) if "schedule_enabled" in row.keys() else True,
             order_index=int(row["order_index"]),
             session_profile_id=int(row["session_profile_id"]) if row["session_profile_id"] is not None else None,
             session_profile_name=row["session_profile_name"],
@@ -620,6 +717,10 @@ class Database:
             last_seen_at=row["last_seen_at"],
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
+            runner=row["runner"] if "runner" in row.keys() else None,
+            entry_command=row["entry_command"] if "entry_command" in row.keys() else None,
+            entry_args_json=row["entry_args_json"] if "entry_args_json" in row.keys() else None,
+            working_dir=row["working_dir"] if "working_dir" in row.keys() else None,
             last_run_at=row["last_run_at"] if "last_run_at" in row.keys() else None,
             last_exit_code=int(row["last_exit_code"]) if "last_exit_code" in row.keys() and row["last_exit_code"] is not None else None,
             total_restarts=int(row["total_restarts"]) if "total_restarts" in row.keys() and row["total_restarts"] is not None else 0,
@@ -655,6 +756,7 @@ class Database:
             next_schedule_at=row["next_schedule_at"],
             next_schedule_task_id=int(row["next_schedule_task_id"]) if row["next_schedule_task_id"] is not None else None,
             next_schedule_task_name=row["next_schedule_task_name"],
+            scheduler_status=str(row["scheduler_status"]) if "scheduler_status" in row.keys() and row["scheduler_status"] else "active",
             updated_at=str(row["updated_at"]),
         )
 

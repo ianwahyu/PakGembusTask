@@ -1,6 +1,6 @@
 # Pak Gembus Task Controller
 
-Bot Telegram untuk menjalankan dan menjadwalkan script Python secara terpusat. Hanya satu task aktif pada satu waktu, dengan scheduler takeover harian, auto-restart, dan panel kontrol lengkap langsung dari Telegram.
+Bot Telegram untuk menjalankan dan menjadwalkan task berbasis `subprocess` secara terpusat. Task bisa berasal dari file di folder `tasks/` atau command task yang dibuat dari Telegram. Hanya satu task aktif pada satu waktu, dengan scheduler takeover harian, auto-restart, dan panel kontrol lengkap langsung dari Telegram.
 
 ---
 
@@ -8,6 +8,8 @@ Bot Telegram untuk menjalankan dan menjadwalkan script Python secara terpusat. H
 
 - **Bot Dashboard** — Kontrol penuh dari Telegram: task, schedule, session, log, config, user management
 - **Scheduler Harian** — Set task jalan pada jam tertentu, takeover otomatis
+- **Command Task** — Buat task command bebas dari Telegram tanpa harus menaruh file baru
+- **Scheduler Control** — Pause/resume scheduler global langsung dari dashboard atau text command
 - **Satu Task Aktif** — Tidak ada bentrok antar task
 - **Auto Restart** — Task yang crash auto restart dengan backoff (10s → 30s → 60s → 300s)
 - **Graceful Stop** — SIGINT → SIGTERM → SIGKILL, disconnect Telethon dengan rapi
@@ -81,10 +83,11 @@ DEFAULT_TIMEZONE=Asia/Jakarta
 | `TASKS_DIR` | tidak | Default `tasks` |
 | `SESSIONS_DIR` | tidak | Default `sessions` |
 
-### 3. Siapkan File
+### 3. Siapkan Task
 
 - Taruh script `.py` ke folder `tasks/`
 - Taruh file `.session` Telethon ke folder `sessions/`
+- Atau buat task command langsung dari menu **Tasks** → **+ New Command Task**
 
 ### 4. Jalankan
 
@@ -99,6 +102,7 @@ python run_bot.py
 3. Buka **Sessions** → pilih session → **Set Creds** → kirim `api_id api_hash`
 4. Buka **Tasks** → pilih task → **Enable** → **Set Time** → **Pick Session**
 5. Tekan **Run Now** untuk test, atau tunggu schedule otomatis
+6. Untuk freeze takeover schedule sementara, pakai **Pause Scheduler** atau command `/pause`
 
 ---
 
@@ -142,20 +146,27 @@ PakGembusTask/
 
 Kirim `/start` atau `/status` untuk membuka dashboard. Menampilkan:
 - Status (running/idle/restarting)
+- Status scheduler global (active/paused)
 - Task aktif + PID + uptime
 - Session yang dipakai
 - Next schedule
 - Quick action: Run, Stop, Refresh
+- Quick action: Pause/Resume Scheduler
 
 ### Task Management
 
 | Aksi | Cara |
 |------|------|
 | Lihat semua task | **Tasks** di dashboard |
+| Buat command task | **Tasks** → **+ New Command Task** |
 | Enable/Disable task | Task Detail → Enable/Disable |
 | Set jadwal | Task Detail → Set Time → kirim `HH:MM` |
+| Aktif/nonaktifkan schedule task | Task Detail → Schedule ON/OFF |
 | Hapus jadwal | Task Detail → Set Time → kirim `off` |
 | Assign session | Task Detail → Pick Session |
+| Ubah executable command task | Task Detail → Set Command |
+| Ubah args command task | Task Detail → Set Args |
+| Ubah working dir command task | Task Detail → Set Workdir |
 | Atur parameter | Task Detail → Config → + Tambah Config |
 | Jalankan manual | Task Detail → Run Now atau dashboard → Run |
 | Stop task | Dashboard → Stop atau Task Detail → Stop Active |
@@ -164,6 +175,7 @@ Kirim `/start` atau `/status` untuk membuka dashboard. Menampilkan:
 ### Schedule
 
 - Buka **Schedule** di dashboard untuk melihat timeline harian
+- Gunakan **Pause Scheduler** untuk menghentikan takeover jadwal tanpa menghapus konfigurasi task
 - Task yang sedang running ditandai `✅ RUNNING`
 - Task yang sudah lewat ditandai `⏳`
 - Task yang belum lewat ditandai `🌙`
@@ -202,6 +214,8 @@ Config adalah parameter yang bisa diatur dari bot tanpa edit kode:
 | `/stop` | Stop task aktif |
 | `/run <nama>` | Jalankan task tertentu |
 | `/refresh` | Scan folder ulang |
+| `/pause` | Pause scheduler global |
+| `/resume` | Resume scheduler global |
 | `/cancel` | Batalkan prompt input |
 
 ### Prompt Input

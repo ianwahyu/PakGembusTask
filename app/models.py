@@ -37,9 +37,11 @@ class TaskRecord:
     id: int
     name: str
     relative_path: str
+    task_type: str
     enabled: bool
     available: bool
     daily_time: str | None
+    schedule_enabled: bool
     order_index: int
     session_profile_id: int | None
     session_profile_name: str | None
@@ -47,6 +49,10 @@ class TaskRecord:
     last_seen_at: str | None
     created_at: str
     updated_at: str
+    runner: str | None = None
+    entry_command: str | None = None
+    entry_args_json: str | None = None
+    working_dir: str | None = None
     last_run_at: str | None = None
     last_exit_code: int | None = None
     total_restarts: int = 0
@@ -66,6 +72,7 @@ class RuntimeState:
     next_schedule_at: str | None
     next_schedule_task_id: int | None
     next_schedule_task_name: str | None
+    scheduler_status: str
     updated_at: str
 
 
