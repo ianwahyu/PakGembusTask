@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import json
@@ -205,6 +205,9 @@ class ControllerApp:
         if data.startswith("nav:sess:"):
             await self._show_sessions_page(event, int(data.rsplit(":", maxsplit=1)[1]))
             return
+        if data.startswith("nav:profiles:"):
+            await self._show_profiles_page(event, int(data.rsplit(":", maxsplit=1)[1]))
+            return
         if data == "nav:logs":
             await self._show_logs_page(event)
             return
@@ -217,6 +220,98 @@ class ControllerApp:
         if data == "task:new_command":
             self.prompts[event.sender_id] = PromptState(kind="task_create_name", target_id=None, return_view="tasks")
             await event.answer("Kirim nama task command baru.", alert=True)
+            return
+        if data == "profile:new":
+            self.prompts[event.sender_id] = PromptState(kind="profile_create_name", target_id=None, return_view="profiles")
+            await event.answer("Kirim nama profile baru.", alert=True)
+            return
+        if data.startswith("profile:view:"):
+            await self._show_profile_detail(event, int(data.rsplit(":", maxsplit=1)[1]))
+            return
+        if data.startswith("profile:toggle:"):
+            profile_id = int(data.rsplit(":", maxsplit=1)[1])
+            profile = self.database.get_profile(profile_id)
+            if profile is not None:
+                self.database.update_profile(profile_id, enabled=not profile.enabled)
+                await self.runtime.reconcile_profiles()
+            await self._show_profile_detail(event, profile_id, notice="Status profile diperbarui.")
+            return
+        if data.startswith("profile:schetoggle:"):
+            profile_id = int(data.rsplit(":", maxsplit=1)[1])
+            profile = self.database.get_profile(profile_id)
+            if profile is not None:
+                self.database.update_profile(profile_id, schedule_enabled=not profile.schedule_enabled)
+                await self._refresh_runtime()
+            await self._show_profile_detail(event, profile_id, notice="Status schedule profile diperbarui.")
+            return
+        if data.startswith("profile:run:"):
+            profile_id = int(data.rsplit(":", maxsplit=1)[1])
+            try:
+                await self.runtime.run_profile_now(profile_id)
+                await self._show_profile_detail(event, profile_id, notice="Profile dijalankan.")
+            except ValueError as exc:
+                await self._show_profile_detail(event, profile_id, notice=str(exc))
+            return
+        if data.startswith("profile:stop:"):
+            profile_id = int(data.rsplit(":", maxsplit=1)[1])
+            await self.runtime.stop_profile(profile_id, reason=f"manual stop by {event.sender_id}")
+            await self._show_profile_detail(event, profile_id, notice="Profile dihentikan.")
+            return
+        if data.startswith("profile:picksess:"):
+            _, _, profile_id_raw, page_raw = data.split(":")
+            await self._show_profile_session_picker(event, int(profile_id_raw), int(page_raw))
+            return
+        if data.startswith("profile:setsess:"):
+            _, _, profile_id_raw, session_id_raw = data.split(":")
+            profile_id = int(profile_id_raw)
+            self.database.update_profile(profile_id, session_profile_id=int(session_id_raw))
+            await self._show_profile_detail(event, profile_id, notice="Session profile di-assign.")
+            return
+        if data.startswith("profile:pickdefault:"):
+            _, _, profile_id_raw, page_raw = data.split(":")
+            await self._show_profile_task_picker(event, int(profile_id_raw), int(page_raw), mode="default")
+            return
+        if data.startswith("profile:setdefault:"):
+            _, _, profile_id_raw, task_id_raw = data.split(":")
+            profile_id = int(profile_id_raw)
+            self.database.update_profile(profile_id, default_task_id=int(task_id_raw))
+            await self._show_profile_detail(event, profile_id, notice="Default task di-assign.")
+            return
+        if data.startswith("profile:schedules:"):
+            await self._show_profile_schedules(event, int(data.rsplit(":", maxsplit=1)[1]))
+            return
+        if data.startswith("profile:schedadd:"):
+            _, _, profile_id_raw, page_raw = data.split(":")
+            await self._show_profile_task_picker(event, int(profile_id_raw), int(page_raw), mode="schedule")
+            return
+        if data.startswith("profile:schedtask:"):
+            _, _, profile_id_raw, task_id_raw = data.split(":")
+            payload = json.dumps({"task_id": int(task_id_raw)}, ensure_ascii=True)
+            profile_id = int(profile_id_raw)
+            self.prompts[event.sender_id] = PromptState(
+                kind="profile_schedule_time",
+                target_id=profile_id,
+                return_view=f"profile_schedules:{profile_id}",
+                extra=payload,
+            )
+            await event.answer("Kirim jam takeover HH:MM.", alert=True)
+            return
+        if data.startswith("profile:schedtoggle:"):
+            schedule_id = int(data.rsplit(":", maxsplit=1)[1])
+            schedule = self.database.get_profile_schedule(schedule_id)
+            if schedule is not None:
+                self.database.update_profile_schedule(schedule_id, enabled=not schedule.enabled)
+                await self._refresh_runtime()
+                await self._show_profile_schedules(event, schedule.profile_id, notice="Schedule takeover diperbarui.")
+            return
+        if data.startswith("profile:scheddel:"):
+            schedule_id = int(data.rsplit(":", maxsplit=1)[1])
+            schedule = self.database.get_profile_schedule(schedule_id)
+            if schedule is not None:
+                profile_id = schedule.profile_id
+                self.database.delete_profile_schedule(schedule_id)
+                await self._refresh_runtime()
+                await self._show_profile_schedules(event, profile_id, notice="Schedule takeover dihapus.")
             return
         if data.startswith("task:toggle:"):
             task_id = int(data.rsplit(":", maxsplit=1)[1])
@@ -481,6 +576,53 @@ class ControllerApp:
                 await self._open_view(event, state.return_view)
                 return True
 
+            if state.kind == "profile_create_name":
+                name = text.strip()
+                if not name:
+                    raise ValueError("Nama profile tidak boleh kosong.")
+                profile_id = self.database.create_profile(name)
+                self.prompts.pop(event.sender_id, None)
+                await self._reply(event, notice("success", "Profile dibuat", [kv("Profile", name, code_style=True)]))
+                await self._show_profile_detail(event, profile_id)
+                return True
+
+            if state.kind == "profile_schedule_time":
+                profile_id = state.target_id
+                assert profile_id is not None
+                if not validate_daily_time(text):
+                    raise ValueError("Format jam harus HH:MM.")
+                payload = json.loads(state.extra or "{}")
+                payload["daily_time"] = text.strip()
+                self.prompts[event.sender_id] = PromptState(
+                    kind="profile_schedule_duration",
+                    target_id=profile_id,
+                    return_view=state.return_view,
+                    extra=json.dumps(payload, ensure_ascii=True),
+                )
+                await self._reply(event, notice("task", "Durasi takeover", [escape_md("Kirim durasi menit, contoh: 30")]))
+                return True
+
+            if state.kind == "profile_schedule_duration":
+                profile_id = state.target_id
+                assert profile_id is not None
+                duration = int(text.strip())
+                if duration <= 0:
+                    raise ValueError("Durasi harus lebih dari 0 menit.")
+                payload = json.loads(state.extra or "{}")
+                task_id = int(payload["task_id"])
+                daily_time = str(payload["daily_time"])
+                self.database.create_profile_schedule(
+                    profile_id=profile_id,
+                    task_id=task_id,
+                    daily_time=daily_time,
+                    duration_minutes=duration,
+                )
+                await self._refresh_runtime()
+                self.prompts.pop(event.sender_id, None)
+                await self._reply(event, notice("success", "Schedule takeover dibuat"))
+                await self._open_view(event, state.return_view)
+                return True
+
             if state.kind == "task_create_name":
                 name = text.strip()
                 if not name:
@@ -698,6 +840,8 @@ class ControllerApp:
         runtime = self.runtime.runtime_state()
         tasks = self.database.list_tasks()
         sessions = self.database.list_session_profiles()
+        profiles = self.database.list_profiles()
+        profile_states = self.runtime.profile_runtime_states()
         now = datetime.now(self.settings.timezone)
         current_slot = winner_for_now(tasks, now)
         upcoming = next_schedule(tasks, now)
@@ -745,15 +889,25 @@ class ControllerApp:
             section("Ringkasan Sistem", EMOJI["info"]),
             kv("Tasks", len(tasks), code_style=True),
             kv("Sessions", len(sessions), code_style=True),
+            kv("Profiles", len(profiles), code_style=True),
+            kv("Profile aktif", sum(1 for state in profile_states if state.active_task_id is not None), code_style=True),
             kv("Last error", runtime.last_error or "-", code_style=True),
         ]
+        active_profile_lines = [
+            f"{state.profile_name or state.profile_id}: {state.active_task_name} ({state.mode or '-'})"
+            for state in profile_states
+            if state.active_task_id is not None
+        ][:4]
+        if active_profile_lines:
+            lines.extend(["", section("Profile Aktif", EMOJI["run"])])
+            lines.extend(escape_md(line) for line in active_profile_lines)
         if notice:
             lines.extend(["", self._info_notice(notice)])
 
         buttons = [
             [Button.inline("\u25b6 Run", b"nav:quickrun"), Button.inline("\u23f9 Stop", b"task:confirm_stop_active"), Button.inline("\U0001f504 Refresh", b"act:refresh")],
             [Button.inline("Pause Scheduler", b"sched:pause") if runtime.scheduler_status == "active" else Button.inline("Resume Scheduler", b"sched:resume")],
-            [Button.inline("Tasks", b"nav:tasks:0"), Button.inline("Schedule", b"nav:sched:0")],
+            [Button.inline("Profiles", b"nav:profiles:0"), Button.inline("Tasks", b"nav:tasks:0"), Button.inline("Schedule", b"nav:sched:0")],
             [Button.inline("Sessions", b"nav:sess:0"), Button.inline("Logs", b"nav:logs"), Button.inline("Users", b"nav:users:0")],
             [Button.inline("Help / Tutorial", b"nav:help")],
         ]
@@ -782,22 +936,24 @@ class ControllerApp:
             screen_title(EMOJI["info"], "Panduan & Tutorial"),
             hint("Pilih topik yang ingin Anda baca cepat dari Telegram mobile."),
             "",
-            f"1. {bold('Quick Start')} — workflow dasar",
-            f"2. {bold('Task & Schedule')} — jadwal dan prioritas",
-            f"3. {bold('Session & Credentials')} — setup koneksi Telegram",
-            f"4. {bold('Task Config')} — parameter task tanpa edit kode",
-            f"5. {bold('Logs & Monitoring')} — log dan event",
-            f"6. {bold('Buat Script Baru')} — aturan dan template",
-            f"7. {bold('Command Cheat Sheet')} — command cepat",
+            f"1. {bold('Quick Start')} - dari nol sampai task jalan",
+            f"2. {bold('Install & Update')} - setup lokal dan update aman",
+            f"3. {bold('Session & Credentials')} - file .session dan API key",
+            f"4. {bold('Profiles & Schedule')} - default/takeover multi-akun",
+            f"5. {bold('Task Config')} - parameter tanpa edit kode",
+            f"6. {bold('Logs & Monitoring')} - log dan event",
+            f"7. {bold('Buat Script Baru')} - pola script Telethon",
+            f"8. {bold('Command Cheat Sheet')} - command cepat",
         ]
         buttons = [
             [Button.inline("1. Quick Start", b"help:page:1")],
-            [Button.inline("2. Task & Schedule", b"help:page:2")],
+            [Button.inline("2. Install & Update", b"help:page:2")],
             [Button.inline("3. Session & Credentials", b"help:page:3")],
-            [Button.inline("4. Task Config", b"help:page:4")],
-            [Button.inline("5. Logs & Monitoring", b"help:page:5")],
-            [Button.inline("6. Buat Script Baru", b"help:page:6")],
-            [Button.inline("7. Command Cheat Sheet", b"help:page:7")],
+            [Button.inline("4. Profiles & Schedule", b"help:page:4")],
+            [Button.inline("5. Task Config", b"help:page:5")],
+            [Button.inline("6. Logs & Monitoring", b"help:page:6")],
+            [Button.inline("7. Buat Script Baru", b"help:page:7")],
+            [Button.inline("8. Command Cheat Sheet", b"help:page:8")],
             [Button.inline("Back", b"nav:home")],
         ]
         await self._render(event, "\n".join(lines), buttons)
@@ -830,240 +986,237 @@ class ControllerApp:
             (
                 "1. Quick Start",
                 [
-                    "Workflow dari nol sampai task berjalan:",
+                    "Alur dari nol sampai task berjalan:",
                     "",
-                    "STEP 1: Siapkan file",
-                    "  - Taruh script .py ke folder tasks/",
-                    "  - Taruh .session ke folder sessions/",
+                    "1. Install dependency:",
+                    "  pip install -r requirements.txt",
                     "",
-                    "STEP 2: Refresh",
-                    "  - Tekan tombol Refresh di dashboard",
-                    "  - Bot otomatis mendeteksi file baru",
+                    "2. Cek setup:",
+                    "  python tools/setup_check.py",
                     "",
-                    "STEP 3: Setup Session",
-                    "  - Buka Sessions > pilih session",
-                    "  - Tekan Set Creds",
-                    "  - Kirim: api_id api_hash",
-                    "  - Contoh: 224069 abc123def456",
+                    "3. Isi .env:",
+                    "  - BOT_TOKEN",
+                    "  - CONTROLLER_API_ID",
+                    "  - CONTROLLER_API_HASH",
+                    "  - WHITELIST_USER_IDS",
                     "",
-                    "STEP 4: Setup Task",
-                    "  - Buka Tasks > pilih task",
-                    "  - Tekan Enable",
-                    "  - Tekan Set Time > kirim jam (HH:MM)",
-                    "  - Tekan Pick Session > pilih session",
+                    "4. Siapkan file:",
+                    "  - .session masuk ke sessions/",
+                    "  - script .py masuk ke tasks/",
+                    "  - contoh: examples/contoh_telethon_task.py",
                     "",
-                    "STEP 5: Jalankan",
-                    "  - Tekan Run Now untuk test",
-                    "  - Atau tunggu schedule otomatis",
+                    "5. Jalankan controller:",
+                    "  python run_bot.py",
                     "",
-                    "STEP 6: Monitor",
-                    "  - Dashboard menampilkan status",
-                    "  - Logs untuk lihat output detail",
-                    "  - Bot kirim notifikasi saat event",
+                    "6. Dari Telegram:",
+                    "  - /start",
+                    "  - Refresh",
+                    "  - Tasks > pilih task > Enable",
+                    "  - Pick Session",
+                    "  - Run Now untuk test",
                 ],
                 [],
             ),
             (
-                "2. Task & Schedule",
+                "2. Install & Update",
                 [
-                    "Cara kerja scheduler:",
+                    "INSTALL BARU:",
+                    f"  {S}",
+                    "  1. pip install -r requirements.txt",
+                    "  2. copy .env.example .env",
+                    "  3. edit .env",
+                    "  4. python tools/setup_check.py",
+                    "  5. python run_bot.py",
+                    f"  {S}",
                     "",
-                    "ATURAN DASAR:",
-                    "  - Hanya 1 task aktif pada satu waktu",
-                    "  - Task berjalan sampai digantikan",
-                    "  - Setiap task punya 1 jam mulai harian",
-                    "  - Task bisa berupa script Python, bash,",
-                    "    atau executable lainnya",
+                    "WAJIB DI .env:",
+                    "  - BOT_TOKEN dari BotFather",
+                    "  - CONTROLLER_API_ID dari my.telegram.org",
+                    "  - CONTROLLER_API_HASH dari my.telegram.org",
+                    "  - WHITELIST_USER_IDS user Telegram kamu",
                     "",
-                    "SET JADWAL:",
-                    "  - Buka task > Set Time",
-                    "  - Kirim format HH:MM (contoh: 08:00)",
-                    "  - Kirim 'off' untuk hapus jadwal",
+                    "UPDATE AMAN:",
+                    "  1. Backup .env",
+                    "  2. Backup sessions/",
+                    "  3. Backup data/",
+                    "  4. git pull",
+                    "  5. pip install -r requirements.txt",
+                    "  6. python tools/setup_check.py",
+                    "  7. restart controller",
                     "",
-                    "SET RUNNER:",
-                    "  - Buka task > Set Runner",
-                    "  - Kirim: bash, node, python3, dll",
-                    "  - Kirim 'auto' untuk auto-detect",
-                    "  - Kirim 'off' untuk jalankan langsung",
-                    "  - Default: auto-detect dari extension",
-                    "",
-                    "PRIORITAS (ORDER):",
-                    "  - Jika 2 task di jam yang sama,",
-                    "    order_index kecil menang",
-                    "  - Move Up/Down untuk ubah urutan",
-                    "  - Task kalah ditandai 'skipped'",
-                    "",
-                    "AUTO-RESTART:",
-                    "  - Jika task crash, bot auto restart",
-                    "  - Delay: 10s > 30s > 60s > 300s",
-                    "  - Tekan Auto Restart untuk toggle",
-                    "",
-                    "MANUAL RUN:",
-                    "  - Run Now: langsung jalan",
-                    "  - Quick Run: pilih dari dashboard",
-                    "  - /run nama_task: via command",
-                    "",
-                    "STOP:",
-                    "  - Tekan Stop di dashboard/task detail",
-                    "  - Ada konfirmasi sebelum stop",
-                    "  - /stop: via command",
-                    "",
-                    "SCHEDULER GLOBAL:",
-                    "  - Pause Scheduler: stop takeover jadwal",
-                    "  - Resume Scheduler: takeover aktif lagi",
-                    "  - /pause dan /resume juga tersedia",
+                    "JANGAN HAPUS:",
+                    "  - sessions/ berisi login Telegram",
+                    "  - data/ berisi database controller",
                 ],
                 [],
             ),
             (
                 "3. Session & Credentials",
                 [
-                    "Session = file .session Telegram",
-                    "Credentials = API key untuk akses TG",
+                    "Session = file .session Telethon.",
+                    "Credential = API ID/API Hash Telegram.",
                     "",
-                    "CARA SETUP:",
-                    "  1. Taruh .session ke folder sessions/",
+                    "CARA SETUP SESSION:",
+                    "  1. Taruh .session ke sessions/",
                     "  2. Tekan Refresh di dashboard",
-                    "  3. Buka Sessions > pilih session",
-                    "  4. Tekan Set Creds",
-                    "  5. Kirim: api_id api_hash",
-                    "     Contoh: 224069 abc123def",
-                    "  6. Untuk hapus creds: kirim 'clear'",
+                    "  3. Buka Tasks > pilih task",
+                    "  4. Pick Session > pilih session",
+                    "",
+                    "API ID/API HASH:",
+                    "  - Default dari CONTROLLER_API_ID",
+                    "    dan CONTROLLER_API_HASH di .env",
+                    "  - Sessions > Set Creds hanya untuk",
+                    "    override per session",
+                    "  - Kirim 'clear' untuk kembali pakai .env",
                     "",
                     "STATUS SESSION:",
-                    "  ON/OFF  = session aktif atau tidak",
+                    "  ON/OFF = status session di daftar",
                     "  OK/MISSING = file ada atau hilang",
-                    "  ready/missing creds = credential",
+                    "  custom creds = punya override sendiri",
+                    "  uses .env creds = pakai credential .env",
                     "",
-                    "ASSIGN KE TASK:",
-                    "  Buka Tasks > pilih task >",
-                    "  Pick Session > pilih session",
-                    "",
-                    "SATU SESSION PER TASK:",
-                    "  Setiap task hanya pakai 1 session.",
-                    "  Session yang sama bisa dipakai",
-                    "  banyak task (tapi tidak bersamaan).",
-                    "",
-                    "API KEY:",
-                    "  Dari my.telegram.org",
-                    "  API ID = angka",
-                    "  API Hash = string panjang",
+                    "CATATAN:",
+                    "  Satu task memilih satu session.",
+                    "  Session sama bisa dipakai banyak task,",
+                    "  tapi controller hanya menjalankan 1 task",
+                    "  pada satu waktu.",
                 ],
                 [],
             ),
             (
-                "4. Task Config",
+                "4. Profiles & Schedule",
                 [
-                    "Config = parameter task dari bot",
-                    "Tanpa perlu edit kode script!",
+                    "Cara kerja profile scheduler:",
+                    "",
+                    "ATURAN DASAR:",
+                    "  - 1 profile = 1 akun/session",
+                    "  - Banyak profile bisa jalan paralel",
+                    "    selama session berbeda",
+                    "  - 1 profile hanya punya 1 task aktif",
+                    "  - Default task jalan terus",
+                    "",
+                    "SET DEFAULT:",
+                    "  - Profiles > pilih profile",
+                    "  - Set Session",
+                    "  - Set Default",
+                    "",
+                    "TAKEOVER EVENT:",
+                    "  - Schedules > + Add Takeover",
+                    "  - Pilih task event",
+                    "  - Kirim jam HH:MM",
+                    "  - Kirim durasi menit",
+                    "",
+                    "SELESAI TAKEOVER:",
+                    "  - Durasi habis: balik default",
+                    "  - Script exit sendiri: balik default",
+                    "  - Crash: catat error, balik default",
+                    "",
+                    "SCHEDULER GLOBAL:",
+                    "  - Pause menahan takeover baru",
+                    "  - Profile aktif tetap jalan",
+                ],
+                [],
+            ),
+            (
+                "5. Task Config",
+                [
+                    "Config = parameter task dari bot.",
+                    "Tanpa perlu edit kode script.",
                     "",
                     "CARA KERJA:",
-                    "  1. Buka Tasks > pilih task > Config",
+                    "  1. Tasks > pilih task > Config",
                     "  2. Tekan + Tambah Config",
-                    "  3. Bot minta KEY (contoh: TARGET_SPOT)",
-                    "  4. Bot minta VALUE (contoh: GuaEmas)",
-                    "  5. Config tersimpan di database",
+                    "  3. Kirim KEY, contoh TARGET_CHAT",
+                    "  4. Kirim VALUE, contoh kampungmaifamxbot",
                     "",
-                    "SAAT TASK DILAKSANAKAN:",
-                    "  Bot kirim env var ke subprocess:",
-                    "  TASK_CONFIG_TARGET_SPOT=GuaEmas",
+                    "SAAT TASK JALAN:",
+                    "  Controller mengirim env var:",
+                    "  TASK_CONFIG_TARGET_CHAT=kampungmaifamxbot",
                     "",
                     "DI SCRIPT:",
                     f"  {S}",
-                    "  Script baca config dari env var:",
-                    "",
-                    "  value = os.getenv(",
-                    "    'TASK_CONFIG_TARGET_SPOT',",
-                    "    'GuaEmas'  # default)",
+                    "  chat = os.getenv(",
+                    "      'TASK_CONFIG_TARGET_CHAT',",
+                    "      'me'",
+                    "  )",
                     f"  {S}",
                     "",
-                    "OPERASI:",
-                    "  Edit = ubah value config",
-                    "  Del = hapus config",
-                    "  + Tambah = tambah config baru",
-                    "",
-                    "CONTOH CONFIG UMUM:",
-                    "  TARGET_SPOT = GuaEmas",
-                    "  ELEVASIO = 20",
-                    "  ATTACK_TOLERANCE = 100",
-                    "  PET_NAME = cat",
+                    "KEY YANG BAGUS:",
+                    "  - TARGET_CHAT",
+                    "  - COMMAND_AWAL",
+                    "  - JEDA_DETIK",
+                    "  - ATTACK_TOLERANCE",
                 ],
                 [],
             ),
             (
-                "5. Logs & Monitoring",
+                "6. Logs & Monitoring",
                 [
                     "3 jenis log:",
                     "",
                     "CONTROLLER LOG:",
-                    "  - Log bot controller sendiri",
                     "  - Startup, shutdown, event sistem",
                     "",
                     "TASK LOG:",
-                    "  - Output print() dari task script",
-                    "  - Otomatis masuk logs/tasks/*.log",
-                    "  - Bisa pilih 30/50/100 lines",
-                    "  - Bisa lihat log semua task",
+                    "  - Output print() dari script",
+                    "  - Masuk ke logs/tasks/*.log",
+                    "  - Bisa dibuka dari menu Logs",
                     "",
                     "EVENTS:",
-                    "  - Riwayat event di database",
-                    "  - Filter: Semua / ERROR only",
-                    "  - Pagination per 8 event",
+                    "  - Riwayat start/stop/crash",
+                    "  - Filter Semua atau ERROR only",
                     "",
                     "NOTIFIKASI OTOMATIS:",
-                    "  Bot kirim pesan saat:",
-                    "  - Task started (jam/manual)",
-                    "  - Task stopped (jam/manual)",
+                    "  - Task started",
+                    "  - Task stopped",
                     "  - Task crashed + auto-restart",
-                    "  - Unauthorized access attempt",
+                    "  - Unauthorized access",
                     "",
-                    "INFO DI NOTIFIKASI:",
-                    "  - Nama task + reason",
-                    "  - PID + session name",
-                    "  - Uptime (lama jalan)",
-                    "  - Exit code (jika crash)",
-                    "  - Restart attempt + delay",
+                    "TIPS:",
+                    "  Pakai print() yang jelas di script",
+                    "  agar mudah debug dari Telegram.",
                 ],
                 [],
             ),
             (
-                "6. Buat Script Baru",
+                "7. Buat Script Baru",
                 [
                     "ATURAN WAJIB:",
                     f"  {S}",
                     "  1. async def main() sebagai entry",
                     "  2. asyncio.run(main()) di bawah",
-                    "  3. Pakai GracefulStop dari task_sdk",
-                    "  4. await asyncio.sleep() bukan sleep()",
-                    "  5. Baca creds dari env var",
-                    "  6. DILARANG: input(), time.sleep()",
+                    "  3. Pakai GracefulStop",
+                    "  4. await asyncio.sleep(), bukan sleep()",
+                    "  5. Baca credential dari env var",
+                    "  6. DILARANG input()",
                     f"  {S}",
                     "",
-                    "TEMPLATE MINIMAL:",
-                    "  Lihat file di examples/:",
-                    "  - heartbeat_task.py (non-TG)",
-                    "  - telethon_task_template.py (TG)",
+                    "CONTOH UTAMA:",
+                    "  examples/contoh_telethon_task.py",
                     "",
-                    "ENV VAR YANG TERSEDIA:",
-                    "  TG_API_ID     = API ID Telegram",
-                    "  TG_API_HASH   = API Hash",
-                    "  TASK_SESSION_PATH = .session path",
-                    "  TASK_CONFIG_*  = custom config",
-                    "  TASK_NAME      = nama task",
-                    "  TASK_RUN_ID    = ID unik per run",
+                    "BAGIAN YANG BIASA DIEDIT:",
+                    "  - chat / TARGET_CHAT",
+                    "  - command_awal / COMMAND_AWAL",
+                    "  - kondisi di handler(event)",
+                    "  - event.respond(...) ",
+                    "  - event.click(...) ",
+                    "  - laporan ke Saved Messages",
                     "",
-                    "SETIAP SCRIPT BISA:",
-                    "  - Dijalankan manual (standalone)",
-                    "  - Dijalankan via controller",
-                    "  - Punya fallback hardcoded values",
+                    "ENV VAR UTAMA:",
+                    "  TG_API_ID",
+                    "  TG_API_HASH",
+                    "  TASK_SESSION_PATH",
+                    "  TASK_CONFIG_*",
+                    "  TASK_NAME",
+                    "  TASK_RUN_ID",
                     "",
-                    "DETAIL LENGKAP:",
-                    "  Baca docs/TASK_SCRIPT_GUIDE.md",
+                    "DETAIL:",
+                    "  docs/TASK_SCRIPT_GUIDE.md",
                 ],
                 [],
             ),
             (
-                "7. Command Cheat Sheet",
+                "8. Command Cheat Sheet",
                 [
                     "TEXT COMMAND:",
                     f"  {S}",
@@ -1078,26 +1231,14 @@ class ControllerApp:
                     f"  {S}",
                     "",
                     "PROMPT INPUT:",
-                    f"  {S}",
-                    "  Set Time     = HH:MM atau 'off'",
-                    "  Set Creds    = api_id api_hash",
-                    "                 atau 'clear'",
-                    "  Add User     = Telegram user ID",
-                    "  Add Config   = KEY lalu VALUE",
-                    f"  {S}",
-                    "",
-                    "QUICK ACTIONS (Dashboard):",
-                    "  Run    = Pilih & jalankan task",
-                    "  Stop   = Stop task aktif",
-                    "  Refresh = Scan folder ulang",
+                    "  Set Time  = HH:MM atau off",
+                    "  Set Creds = api_id api_hash atau clear",
+                    "  Add User  = Telegram user ID",
+                    "  Config    = KEY lalu VALUE",
                     "",
                     "NAVIGASI:",
-                    "  Tasks    = Daftar semua task",
-                    "  Schedule = Timeline harian",
-                    "  Sessions = Daftar .session",
-                    "  Logs     = Log & events viewer",
-                    "  Users    = Whitelist management",
-                    "  Help     = Tutorial ini",
+                    "  Tasks, Schedule, Sessions, Logs,",
+                    "  Users, Help / Tutorial",
                 ],
                 [],
             ),
@@ -1221,7 +1362,7 @@ class ControllerApp:
                 Button.inline("Move Up", f"task:move:{task.id}:up".encode()),
                 Button.inline("Move Down", f"task:move:{task.id}:down".encode()),
             ],
-            [Button.inline("Back", b"nav:tasks:0"), Button.inline("Help", b"help:page:2")],
+            [Button.inline("Back", b"nav:tasks:0"), Button.inline("Help", b"help:page:4")],
         ]
         if task.task_type == "command":
             buttons.insert(
@@ -1257,7 +1398,7 @@ class ControllerApp:
             buttons.append([Button.inline(f"Edit {cfg.key}", f"task:config_edit:{task_id}:{cfg.key}".encode())])
             buttons.append([Button.inline(f"Del {cfg.key}", f"task:config_del:{task_id}:{cfg.key}".encode())])
         buttons.append([Button.inline("+ Tambah Config", f"task:config_add:{task_id}".encode())])
-        buttons.append([Button.inline("Back", f"task:view:{task_id}".encode()), Button.inline("Help", b"help:page:4")])
+        buttons.append([Button.inline("Back", f"task:view:{task_id}".encode()), Button.inline("Help", b"help:page:5")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_schedule_page(self, event, page: int, notice: str | None = None) -> None:
@@ -1276,19 +1417,19 @@ class ControllerApp:
         upcoming = next_schedule(tasks, now)
 
         lines = [
-            screen_title(EMOJI["schedule"], "Schedule Hari Ini"),
-            hint(f"{escape_md(now.strftime('%d %b %Y'))} • ubah jadwal dalam beberapa tap"),
+            screen_title(EMOJI["schedule"], "Legacy Task Schedule"),
+            hint(f"{escape_md(now.strftime('%d %b %Y'))} • scheduler utama multi-akun ada di Profiles"),
             "",
             kv("Scheduler", runtime.scheduler_status.upper(), code_style=True),
-            kv("Current", current_slot.task.name if current_slot else "-", code_style=True),
+            kv("Legacy current", current_slot.task.name if current_slot else "-", code_style=True),
             kv(
                 "Next",
                 f"{upcoming.task.name} @ {upcoming.scheduled_at.strftime('%H:%M')}" if upcoming else "-",
                 code_style=True,
             ),
             "",
-            section("Aksi Cepat", EMOJI["schedule"]),
-            escape_md("Tap task untuk ubah jadwal dengan cepat:"),
+            section("Catatan", EMOJI["schedule"]),
+            escape_md("Jadwal task lama tidak dijalankan otomatis. Pakai Profiles untuk default/takeover multi-akun."),
             "",
         ]
 
@@ -1299,7 +1440,7 @@ class ControllerApp:
                 status = self._schedule_status_label(task, runtime=runtime)
                 lines.append(f"{icon} {code(task.daily_time or '--:--')} {code(task.name)} [{escape_md(status)}]")
         else:
-            lines.append(notice("warning", "Belum ada task yang punya jadwal."))
+            lines.append(notice("warning", "Belum ada legacy task schedule. Pakai Profiles untuk jadwal multi-akun."))
 
         all_lines = schedule_lines(tasks)
         skipped_lines = [line for line in all_lines if "skipped:" in line]
@@ -1328,7 +1469,7 @@ class ControllerApp:
                 Button.inline("Pause Scheduler", b"sched:pause")
                 if runtime.scheduler_status == "active"
                 else Button.inline("Resume Scheduler", b"sched:resume"),
-                Button.inline("Advanced Order", f"nav:schedadv:{page}".encode()),
+                Button.inline("Profiles", b"nav:profiles:0"),
             ]
         )
         buttons.append([Button.inline("Back", b"nav:home")])
@@ -1365,12 +1506,149 @@ class ControllerApp:
         buttons.append([Button.inline("Back to Schedule", f"nav:sched:{page}".encode())])
         await self._render(event, "\n".join(lines), buttons)
 
+    async def _show_profiles_page(self, event, page: int, notice: str | None = None) -> None:
+        profiles = self.database.list_profiles()
+        states = {state.profile_id: state for state in self.runtime.profile_runtime_states()}
+        chunk, page, total_pages = self._paginate(profiles, page)
+        lines = [screen_title(EMOJI["session"], "Profiles"), hint("Profile = akun/session + default task + takeover schedule."), ""]
+        for profile in chunk:
+            state = states.get(profile.id)
+            status = state.status if state else "idle"
+            task_name = state.active_task_name if state and state.active_task_name else profile.default_task_name or "-"
+            lines.append(
+                f"{code(profile.name)} • {escape_md('ON' if profile.enabled else 'OFF')} • "
+                f"{escape_md(profile.session_profile_name or '-')} • {escape_md(task_name)} • {escape_md(status)}"
+            )
+        if not chunk:
+            lines.append(notice("info", "Belum ada profile. Tekan + New Profile."))
+        if notice:
+            lines.extend(["", self._info_notice(notice)])
+
+        buttons = [[Button.inline(profile.name[:45], f"profile:view:{profile.id}".encode())] for profile in chunk]
+        buttons.extend(self._pager_buttons("nav:profiles", page, total_pages))
+        buttons.append([Button.inline("+ New Profile", b"profile:new")])
+        buttons.append([Button.inline("Back", b"nav:home")])
+        await self._render(event, "\n".join(lines), buttons)
+
+    async def _show_profile_detail(self, event, profile_id: int, notice: str | None = None) -> None:
+        profile = self.database.get_profile(profile_id)
+        if profile is None:
+            await self._show_profiles_page(event, 0, notice="Profile tidak ditemukan.")
+            return
+        state = self.database.get_profile_runtime_state(profile_id)
+        lines = [screen_title(EMOJI["session"], "Profile Detail"), ""]
+        lines.append(kv("Nama", profile.name, code_style=True))
+        lines.append(kv("Enabled", "ya" if profile.enabled else "tidak", code_style=True))
+        lines.append(kv("Schedule", "ya" if profile.schedule_enabled else "tidak", code_style=True))
+        lines.append(kv("Session", profile.session_profile_name or "-", code_style=True))
+        lines.append(kv("Default task", profile.default_task_name or "-", code_style=True))
+        lines.append(kv("Status", state.status if state else "idle", code_style=True))
+        if state and state.active_task_name:
+            lines.append(kv("Active task", state.active_task_name, code_style=True))
+            lines.append(kv("Mode", state.mode or "-", code_style=True))
+            lines.append(kv("PID", state.pid or "-", code_style=True))
+            lines.append(kv("Uptime", self._format_uptime(state.started_at), code_style=True))
+        schedules = self.database.list_profile_schedules(profile_id)
+        lines.extend(["", section("Takeover Schedule", EMOJI["schedule"])])
+        if schedules:
+            for schedule in schedules[:5]:
+                status = "ON" if schedule.enabled else "OFF"
+                lines.append(f"{code(schedule.daily_time)} {escape_md(schedule.task_name or '-')} {code(str(schedule.duration_minutes) + 'm')} {escape_md(status)}")
+        else:
+            lines.append("-")
+        if notice:
+            lines.extend(["", self._info_notice(notice)])
+
+        buttons = [
+            [
+                Button.inline("Disable" if profile.enabled else "Enable", f"profile:toggle:{profile.id}".encode()),
+                Button.inline("Schedule ON/OFF", f"profile:schetoggle:{profile.id}".encode()),
+            ],
+            [
+                Button.inline("Set Session", f"profile:picksess:{profile.id}:0".encode()),
+                Button.inline("Set Default", f"profile:pickdefault:{profile.id}:0".encode()),
+            ],
+            [
+                Button.inline("Run Profile", f"profile:run:{profile.id}".encode()),
+                Button.inline("Stop Profile", f"profile:stop:{profile.id}".encode()),
+            ],
+            [Button.inline("Schedules", f"profile:schedules:{profile.id}".encode())],
+            [Button.inline("Back", b"nav:profiles:0")],
+        ]
+        await self._render(event, "\n".join(lines), buttons)
+
+    async def _show_profile_schedules(self, event, profile_id: int, notice: str | None = None) -> None:
+        profile = self.database.get_profile(profile_id)
+        if profile is None:
+            await self._show_profiles_page(event, 0, notice="Profile tidak ditemukan.")
+            return
+        schedules = self.database.list_profile_schedules(profile_id)
+        lines = [screen_title(EMOJI["schedule"], "Profile Schedule"), kv("Profile", profile.name, code_style=True), ""]
+        for schedule in schedules:
+            status = "ON" if schedule.enabled else "OFF"
+            lines.append(
+                f"{code(schedule.daily_time)} • {escape_md(schedule.task_name or '-')} • "
+                f"{code(str(schedule.duration_minutes) + 'm')} • {escape_md(status)}"
+            )
+        if not schedules:
+            lines.append(notice("info", "Belum ada takeover schedule."))
+        if notice:
+            lines.extend(["", self._info_notice(notice)])
+
+        buttons = []
+        for schedule in schedules:
+            buttons.append(
+                [
+                    Button.inline("OFF" if schedule.enabled else "ON", f"profile:schedtoggle:{schedule.id}".encode()),
+                    Button.inline("Delete", f"profile:scheddel:{schedule.id}".encode()),
+                ]
+            )
+        buttons.append([Button.inline("+ Add Takeover", f"profile:schedadd:{profile_id}:0".encode())])
+        buttons.append([Button.inline("Back", f"profile:view:{profile_id}".encode())])
+        await self._render(event, "\n".join(lines), buttons)
+
+    async def _show_profile_session_picker(self, event, profile_id: int, page: int) -> None:
+        profile = self.database.get_profile(profile_id)
+        if profile is None:
+            await self._show_profiles_page(event, 0, notice="Profile tidak ditemukan.")
+            return
+        sessions = self.database.list_session_profiles()
+        chunk, page, total_pages = self._paginate(sessions, page)
+        lines = [screen_title(EMOJI["session"], "Pilih Session Profile"), kv("Profile", profile.name, code_style=True), ""]
+        for session in chunk:
+            lines.append(f"{code(session.name)} • {escape_md('OK' if session.available else 'MISSING')}")
+        buttons = [[Button.inline(session.name[:45], f"profile:setsess:{profile_id}:{session.id}".encode())] for session in chunk]
+        buttons.extend(self._pager_buttons(f"profile:picksess:{profile_id}", page, total_pages))
+        buttons.append([Button.inline("Back", f"profile:view:{profile_id}".encode())])
+        await self._render(event, "\n".join(lines), buttons)
+
+    async def _show_profile_task_picker(self, event, profile_id: int, page: int, *, mode: str) -> None:
+        profile = self.database.get_profile(profile_id)
+        if profile is None:
+            await self._show_profiles_page(event, 0, notice="Profile tidak ditemukan.")
+            return
+        tasks = [task for task in self.database.list_tasks() if task.available]
+        chunk, page, total_pages = self._paginate(tasks, page)
+        title = "Pilih Default Task" if mode == "default" else "Pilih Takeover Task"
+        lines = [screen_title(EMOJI["task"], title), kv("Profile", profile.name, code_style=True), ""]
+        for task in chunk:
+            lines.append(f"{code(task.name)} • {escape_md('ON' if task.enabled else 'OFF')}")
+        buttons = []
+        for task in chunk:
+            callback = f"profile:setdefault:{profile_id}:{task.id}" if mode == "default" else f"profile:schedtask:{profile_id}:{task.id}"
+            buttons.append([Button.inline(task.name[:45], callback.encode())])
+        pager_prefix = f"profile:pickdefault:{profile_id}" if mode == "default" else f"profile:schedadd:{profile_id}"
+        buttons.extend(self._pager_buttons(pager_prefix, page, total_pages))
+        back = f"profile:view:{profile_id}" if mode == "default" else f"profile:schedules:{profile_id}"
+        buttons.append([Button.inline("Back", back.encode())])
+        await self._render(event, "\n".join(lines), buttons)
+
     async def _show_sessions_page(self, event, page: int, notice: str | None = None) -> None:
         sessions = self.database.list_session_profiles()
         chunk, page, total_pages = self._paginate(sessions, page)
         lines = [screen_title(EMOJI["session"], "Sessions"), ""]
         for profile in chunk:
-            cred = "ready" if profile.api_id and profile.api_hash else "missing creds"
+            cred = "custom creds" if profile.api_id and profile.api_hash else "uses .env creds"
             lines.append(f"{code(profile.name)} • {escape_md('ON' if profile.active else 'OFF')} • {escape_md('OK' if profile.available else 'MISSING')} • {escape_md(cred)}")
         if not chunk:
             lines.append(notice("warning", "Belum ada file `.session` di folder sessions/."))
@@ -1393,8 +1671,8 @@ class ControllerApp:
         lines.append(kv("Path", profile.relative_path, code_style=True))
         lines.append(kv("Active", "ya" if profile.active else "tidak", code_style=True))
         lines.append(kv("Available", "ya" if profile.available else "tidak", code_style=True))
-        lines.append(kv("API ID", profile.api_id or "-", code_style=True))
-        lines.append(kv("API Hash", "configured" if profile.api_hash else "-", code_style=True))
+        lines.append(kv("API ID", profile.api_id or "from .env", code_style=True))
+        lines.append(kv("API Hash", "custom" if profile.api_hash else "from .env", code_style=True))
         if notice:
             lines.extend(["", self._info_notice(notice)])
 
@@ -1458,6 +1736,10 @@ class ControllerApp:
             active_task = self.database.get_task(runtime.active_task_id)
             if active_task:
                 buttons.append([Button.inline(f"Active: {active_task.name}", f"log:task:{runtime.active_task_id}:50".encode())])
+        for state in self.runtime.profile_runtime_states():
+            if state.active_task_id is not None and state.active_task_name:
+                label = f"{state.profile_name}: {state.active_task_name}"[:45]
+                buttons.append([Button.inline(label, f"log:task:{state.active_task_id}:50".encode())])
 
         buttons.append([Button.inline("Events (semua)", b"log:events::0")])
         buttons.append([Button.inline("Events (ERROR)", b"log:events:ERROR:0")])
@@ -1466,7 +1748,7 @@ class ControllerApp:
             log_name = task.name
             buttons.append([Button.inline(log_name[:45], f"log:task:{task.id}:50".encode())])
 
-        buttons.append([Button.inline("Back", b"nav:home"), Button.inline("Help", b"help:page:5")])
+        buttons.append([Button.inline("Back", b"nav:home"), Button.inline("Help", b"help:page:6")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_events_page(self, event, *, level: str = "", page: int = 0) -> None:
@@ -1536,6 +1818,12 @@ class ControllerApp:
             return
         if view == "users":
             await self._show_users_page(event, 0)
+            return
+        if view == "profiles":
+            await self._show_profiles_page(event, 0)
+            return
+        if view.startswith("profile_schedules:"):
+            await self._show_profile_schedules(event, int(view.split(":", maxsplit=1)[1]))
             return
         if view == "logs":
             await self._show_logs_page(event)
@@ -1609,6 +1897,10 @@ class ControllerApp:
             return f"task:view:{view.split(':', maxsplit=1)[1]}".encode()
         if view.startswith("sess:"):
             return f"sess:view:{view.split(':', maxsplit=1)[1]}".encode()
+        if view.startswith("profile:"):
+            return f"profile:view:{view.split(':', maxsplit=1)[1]}".encode()
+        if view == "profiles":
+            return b"nav:profiles:0"
         if view == "users":
             return b"nav:users:0"
         return b"nav:home"

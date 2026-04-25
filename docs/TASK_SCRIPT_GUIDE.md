@@ -1,296 +1,284 @@
 # Panduan Membuat Task Script Baru
 
-Dokumen ini menjelaskan aturan dan konvensi yang **wajib** diikuti saat menulis script task baru agar kompatibel dengan PakGembusTask Controller.
-
----
+Dokumen ini menjelaskan pola script task yang kompatibel dengan PakGembusTask Controller. Gunakan [../examples/contoh_telethon_task.py](../examples/contoh_telethon_task.py) sebagai contoh utama karena strukturnya dibuat mengikuti script produksi seperti `tasks/pet.py` dan `tasks/slotsixoptimus.py`.
 
 ## Daftar Isi
 
-1. [Aturan Wajib](#1-aturan-wajib)
-2. [Environment Variable](#2-environment-variable)
-3. [Task Config](#3-task-config-dari-bot)
-4. [GracefulStop: Dengan vs Tanpa](#4-gracefulstop-dengan-vs-tanpa)
-5. [load_task_context(): Perlu atau Tidak?](#5-load_task_context-perlu-atau-tidak)
-6. [Struktur Script](#6-struktur-script)
-7. [Template](#7-template)
-8. [Anti-Pattern](#8-anti-pattern-yang-harus-dihindari)
-9. [Task dengan Event Handler Telethon](#9-task-dengan-event-handler-telethon)
-10. [Task Non-Telethon](#10-task-non-telethon)
-11. [Checklist Sebelum Deploy](#11-checklist-sebelum-deploy)
-
----
+1. Aturan Wajib
+2. Environment Variable
+3. Task Config
+4. Struktur Script Telethon
+5. GracefulStop
+6. Template Ringkas
+7. Anti-Pattern
+8. Task Non-Python
+9. Checklist Sebelum Deploy
 
 ## 1. Aturan Wajib
 
 | # | Aturan | Alasan |
-|---|--------|--------|
-| 1 | Entry point harus berupa `async def main()` yang dipanggil dari `asyncio.run(main())` | Controller menjalankan script sebagai subprocess, tidak ada event loop yang dibagikan |
-| 2 | Gunakan `from app.task_sdk import GracefulStop` | Menyediakan mekanisme shutdown yang rapi saat controller mengirim sinyal stop |
-| 3 | Instal `GracefulStop` di awal `main()` dan cek `stopper.is_stopped` di loop/handler | Controller mengirim SIGINT/SIGTERM untuk menghentikan task |
-| 4 | Ganti semua `sleep(N)` dengan `await asyncio.sleep(N)` | `time.sleep()` memblokir event loop dan membuat task tidak bisa dihentikan |
-| 5 | Baca credentials dari env var, fallback ke hardcoded hanya untuk development | Controller mengirim credentials via env var dari session profile |
-| 6 | Tidak boleh ada `input()` | Script berjalan sebagai subprocess, tidak ada stdin interaktif |
-| 7 | Import Telethon client **di dalam** `main()`, bukan di top-level | Telethon membuat event loop saat import, bentrok dengan `asyncio.run()` |
-| 8 | Register handler Telethon **di dalam** `main()` setelah `client.start()` | Handler perlu akses ke `stopper` dan client yang sudah terhubung |
-| 9 | Cek `stopper.is_stopped` di setiap handler Telethon | Agar handler tidak memproses pesan saat task sedang dihentikan |
-| 10 | Buat shutdown watcher task yang memanggil `await stopper.wait()` lalu `await client.disconnect()` | Agar client Telethon disconnect rapi saat sinyal stop diterima |
-
----
+| --- | --- | --- |
+| 1 | Entry point berupa `async def main()` dan `asyncio.run(main())` | Controller menjalankan script sebagai subprocess |
+| 2 | Gunakan `GracefulStop` | Stop dari controller bisa disconnect Telethon dengan rapi |
+| 3 | Gunakan `await asyncio.sleep()` | `time.sleep()` memblokir event loop |
+| 4 | Baca credential dari env var | Controller mengirim credential dan session saat task start |
+| 5 | Buat `TelegramClient` di dalam `main()` | Menghindari bentrok event loop |
+| 6 | Register handler setelah `client.start()` | Handler perlu client yang sudah siap |
+| 7 | Cek `stopper.is_stopped` di handler | Pesan baru tidak diproses saat task sedang stop |
+| 8 | Buat shutdown watcher | Stop dari bot langsung memutus client |
+| 9 | Cleanup di `finally` | Session file lebih aman |
+| 10 | Jangan pakai `input()` | Subprocess tidak interaktif |
 
 ## 2. Environment Variable
 
-Controller mengirim env var berikut ke setiap task saat startup:
-
-### Env Var Standar
+Controller mengirim env var berikut ke setiap task:
 
 | Variable | Contoh | Penjelasan |
-|----------|--------|------------|
-| `TASK_NAME` | `pet.py` | Nama task (nama file) |
-| `TASK_RUN_ID` | `a1b2c3d4e5f6` | ID unik per run |
-| `TASK_SESSION_PROFILE` | `gembus` | Nama session profile yang dipilih |
-| `TASK_SESSION_PATH` | full path | Path absolut file .session |
-| `TG_API_ID` | `224069` | API ID Telegram |
-| `TG_API_HASH` | hash string | API hash Telegram |
-| `TASK_LOG_PATH` | full path | Path file log task |
-| `PYTHONPATH` | project root | Supaya `from app.task_sdk import ...` berfungsi |
+| --- | --- | --- |
+| `TASK_NAME` | `pet.py` | Nama task |
+| `TASK_RUN_ID` | `a1b2c3d4` | ID unik per run |
+| `TASK_SESSION_PROFILE` | `gembus` | Nama session yang dipilih |
+| `TASK_SESSION_PATH` | full path | Path file `.session` |
+| `TG_API_ID` | `224069` | API ID dari session profile, fallback ke `.env` |
+| `TG_API_HASH` | hash string | API Hash dari session profile, fallback ke `.env` |
+| `TASK_LOG_PATH` | full path | Path log task |
+| `PYTHONPATH` | project root | Agar `from app.task_sdk import ...` bisa jalan |
+| `TASK_CONFIG_*` | bebas | Config dari menu Task Config |
+| `PROFILE_ID` | `1` | ID profile jika task dijalankan dari profile |
+| `PROFILE_NAME` | `Akun 1` | Nama profile |
+| `PROFILE_MODE` | `DEFAULT` / `TAKEOVER` | Mode task dalam profile |
+| `PROFILE_SCHEDULE_ID` | `3` | ID takeover schedule, kosong untuk default task |
 
-### Env Var Config (per task, dikonfigurasi dari bot)
-
-| Variable | Contoh | Penjelasan |
-|----------|--------|------------|
-| `TASK_CONFIG_TARGET_SPOT` | `GuaEmas` | Config key-value, prefix `TASK_CONFIG_` |
-| `TASK_CONFIG_ELEVASIO` | `20` | Config key-value |
-| `TASK_CONFIG_*` | (bebas) | Semua config yang ditambahkan via bot |
-
-### Cara Baca Env Var di Script
+Pola baca credential:
 
 ```python
 import os
 
-# Credentials -- wajib fallback ke hardcoded untuk testing manual
 api_id = int(os.getenv("TG_API_ID", "0")) or 224069
-api_hash = os.getenv("TG_API_HASH", "") or "f2ddfd53867f28a3b6b98e80fa010e9d"
+api_hash = os.getenv("TG_API_HASH", "") or "isi_api_hash_default_kalau_test_manual"
 session_path = os.getenv("TASK_SESSION_PATH", "") or "gembus"
-
-# Config -- wajib fallback ke default value
-TARGET_SPOT = os.getenv("TASK_CONFIG_TARGET_SPOT", "GuaEmas")
-ELEVASIO = int(os.getenv("TASK_CONFIG_ELEVASIO", "20"))
 ```
 
----
+Fallback hanya untuk test manual. Saat dijalankan dari controller, env var akan terisi otomatis.
 
-## 3. Task Config (dari Bot)
-
-Task config adalah key-value pair yang bisa diatur dari bot Telegram tanpa mengubah kode script.
-
-**Cara kerja:**
-
-1. Di bot, buka Task Detail > Config > Tambah Config
-2. Misalnya tambah key `TARGET_SPOT` dengan value `GuaEmas`
-3. Controller mengirim env var `TASK_CONFIG_TARGET_SPOT=GuaEmas` ke subprocess
-4. Script membaca dengan `os.getenv("TASK_CONFIG_TARGET_SPOT", "GuaEmas")`
-
-**Konvensi penamaan config key:**
-
-- Gunakan UPPER_SNAKE_CASE
-- Nama harus deskriptif, contoh: `TARGET_SPOT`, `ELEVASIO`, `ATTACK_TOLERANCE`
-- Default value harus aman (tidak membuat script crash jika config belum diatur)
-
----
-
-## 4. GracefulStop: Dengan vs Tanpa
-
-Ini bagian **paling penting** dari task script. `GracefulStop` adalah satu-satunya cara agar controller bisa menghentikan task dengan rapi.
-
-### Apa itu GracefulStop?
-
-`GracefulStop` menangkap sinyal OS (SIGINT, SIGTERM) dan mengubahnya menjadi flag `is_stopped` yang bisa dicek di dalam script. Ini memungkinkan script untuk:
-
-1. Berhenti memproses pesan baru
-2. Disconnect TelegramClient dengan bersih
-3. Menutup koneksi dan file dengan rapi
-
-### Bagaimana Controller Menghentikan Task?
-
-Saat kamu tekan **Stop** di bot, controller menjalankan proses bertahap di `app/runtime.py`:
-
-```
-Langkah 1: SIGINT   -> tunggu 10 detik
-Langkah 2: SIGTERM  -> tunggu 5 detik
-Langkah 3: SIGKILL  -> force kill tanpa tunggu
-```
-
-### DENGAN GracefulStop (Rekomendasi)
+Jika script perlu tahu sedang berjalan sebagai default atau takeover:
 
 ```python
-from app.task_sdk import GracefulStop
+profile_mode = os.getenv("PROFILE_MODE", "")
+if profile_mode == "TAKEOVER":
+    print("Task ini sedang menjalankan event takeover")
+```
+
+## 3. Task Config
+
+Task Config adalah key-value yang diatur dari Telegram:
+
+1. Buka **Tasks** > pilih task > **Config**.
+2. Tekan **+ Tambah Config**.
+3. Kirim key, contoh `TARGET_CHAT`.
+4. Kirim value, contoh `kampungmaifamxbot`.
+5. Script menerima `TASK_CONFIG_TARGET_CHAT=kampungmaifamxbot`.
+
+Pola di script:
+
+```python
+chat = os.getenv("TASK_CONFIG_TARGET_CHAT", "me")
+jeda_detik = int(os.getenv("TASK_CONFIG_JEDA_DETIK", "2"))
+```
+
+Gunakan `UPPER_SNAKE_CASE` untuk key config dan selalu sediakan default value yang aman.
+
+## 4. Struktur Script Telethon
+
+Pola yang dipakai project:
+
+1. Import standar, `os`, `asyncio`, `TelegramClient`, `events`.
+2. Import `GracefulStop` dan `load_task_context`.
+3. Definisikan credential/config global dari env var.
+4. Buat helper kecil seperti `timestamp()`.
+5. Di `main()`, load context dan install stopper.
+6. Buat client dan `await client.start()`.
+7. Resolve chat target.
+8. Register handler.
+9. Buat `_shutdown_watcher()`.
+10. Kirim command awal.
+11. `await client.run_until_disconnected()`.
+12. Cleanup di `finally`.
+
+Contoh lengkap ada di:
+
+```text
+examples/contoh_telethon_task.py
+```
+
+## 5. GracefulStop
+
+Saat tombol **Stop** ditekan, controller mengirim sinyal ke proses task. `GracefulStop` menangkap sinyal itu dan membuat flag `stopper.is_stopped` menjadi `True`.
+
+Pola wajib:
+
+```python
+stopper = GracefulStop()
+stopper.install()
+
+@client.on(events.NewMessage(chat_entity))
+async def handler(event):
+    if stopper.is_stopped:
+        return
+    # proses pesan
+
+async def _shutdown_watcher():
+    await stopper.wait()
+    await client.disconnect()
+
+shutdown_task = asyncio.create_task(_shutdown_watcher())
+try:
+    await client.run_until_disconnected()
+finally:
+    shutdown_task.cancel()
+    await client.disconnect()
+```
+
+Tanpa pola ini, task bisa menunggu timeout stop dan session Telethon lebih berisiko rusak.
+
+## 6. Template Ringkas
+
+```python
+from __future__ import annotations
+
+import asyncio
+import os
+
+from telethon import TelegramClient, events
+
+from app.task_sdk import GracefulStop, load_task_context
+
+api_id = int(os.getenv("TG_API_ID", "0")) or 224069
+api_hash = os.getenv("TG_API_HASH", "") or "isi_api_hash_default_kalau_test_manual"
+session_path = os.getenv("TASK_SESSION_PATH", "") or "gembus"
+
+chat = os.getenv("TASK_CONFIG_TARGET_CHAT", "me")
+command_awal = os.getenv("TASK_CONFIG_COMMAND_AWAL", "/start")
+
 
 async def main():
+    ctx = load_task_context()
     stopper = GracefulStop()
-    stopper.install()  # Tangkap SIGINT/SIGTERM
+    stopper.install()
 
     client = TelegramClient(session_path, api_id, api_hash)
     await client.start()
+    chat_entity = await client.get_input_entity(chat)
 
-    @client.on(events.NewMessage(chat))
+    @client.on(events.NewMessage(chat_entity))
     async def handler(event):
-        if stopper.is_stopped:  # Cek sebelum proses
+        if stopper.is_stopped:
             return
-        # ... proses pesan ...
+        if (event.raw_text or "").lower() == "ping":
+            await event.reply("pong")
 
-    # Shutdown watcher: putuskan client saat sinyal stop
     async def _shutdown_watcher():
         await stopper.wait()
         await client.disconnect()
 
     shutdown_task = asyncio.create_task(_shutdown_watcher())
     try:
+        print(f"Task start: {ctx.task_name} session={ctx.session_profile}")
+        await client.send_message(chat_entity, command_awal)
         await client.run_until_disconnected()
     finally:
         shutdown_task.cancel()
         await client.disconnect()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
-**Apa yang terjadi saat Stop ditekan:**
+## 7. Anti-Pattern
 
-```
-00:00s  Controller kirim SIGINT
-00:00s  GracefulStop.install() menangkap sinyal
-00:00s  stopper.is_stopped = True
-00:00s  Handler berhenti memproses pesan baru
-00:00s  _shutdown_watcher terbangun
-00:00s  client.disconnect() dipanggil
-00:00s  run_until_disconnected() return
-00:00s  Process exit dengan code 0 (sukses)
-        Total waktu: < 1 detik
-```
+Hindari ini:
 
-### TANPA GracefulStop
+- `time.sleep(...)` di async function.
+- `input()` di task.
+- Membuat `TelegramClient` di top-level.
+- Tidak cek `stopper.is_stopped` di handler.
+- Tidak punya `_shutdown_watcher()`.
+- Menaruh token/API hash rahasia di log.
+- Mengubah file `.session` saat task lain sedang memakai session yang sama.
 
-```python
-async def main():
-    client = TelegramClient(session_path, api_id, api_hash)
-    await client.start()
+## 8. Task Non-Python
 
-    @client.on(events.NewMessage(chat))
-    async def handler(event):
-        # Tidak ada cek stopper
-        # ... proses pesan ...
+Controller juga bisa menjalankan `.sh`, `.js`, `.ts`, `.rb`, `.pl`, `.lua`, `.ps1`, `.bat`, `.cmd`, dan `.exe`.
 
-    await client.run_until_disconnected()  # Tidak ada cara untuk disconnect
-```
+Untuk non-Python task:
 
-**Apa yang terjadi saat Stop ditekan:**
+- Baca config dari env var `TASK_CONFIG_*`.
+- Tulis output ke stdout/stderr agar masuk log.
+- Handle SIGINT/SIGTERM jika runner mendukung.
+- Exit code `0` berarti sukses, non-zero dianggap crash.
 
-```
-00:00s  Controller kirim SIGINT       -> Tidak ada handler! Diabaikan.
-00:10s  Controller kirim SIGTERM      -> Tidak ada handler! Diabaikan.
-00:15s  Controller kirim SIGKILL      -> Force kill proses
-00:15s  TelegramClient mati mendadak
-00:15s  File .session mungkin CORRUPT
-00:15s  Perlu login ulang / re-auth
-        Total waktu: 15+ detik
-```
+## 9. Checklist Sebelum Deploy
 
-### Perbandingan Lengkap
+- Script ada di folder `tasks/`.
+- File `.session` ada di folder `sessions/`.
+- `.env` sudah berisi `BOT_TOKEN`, `CONTROLLER_API_ID`, `CONTROLLER_API_HASH`, dan `WHITELIST_USER_IDS`.
+- Task sudah di-Refresh dari dashboard.
+- Task sudah Enable.
+- Task sudah Pick Session.
+- Jika perlu schedule, `Set Time` sudah diisi `HH:MM`.
+- Config task sudah dibuat dengan key yang sesuai env var.
+- Script memakai `GracefulStop`.
+- Stop task sudah dites dan client disconnect rapi.
+- Log task bisa dibaca dari menu Logs.
 
-| Aspek | Dengan GracefulStop | Tanpa GracefulStop |
-|-------|--------------------|--------------------|
-| Waktu stop | < 1 detik | 15+ detik |
-| Session file | Aman, disconnect rapi | Berisiko corrupt |
-| Re-login | Tidak perlu | Mungkin perlu |
-| Handler aman | Berhenti proses baru | Tetap jalan sampai killed |
-| Cleanup | finally block jalan | Tidak ada cleanup |
-| User experience | Notifikasi cepat | Notifikasi lama, 15s timeout |
-| Ctrl+C manual | Berhenti rapi juga | Bergantung pada Telethon default |
+## Profile Multi-Akun
 
----
+Untuk multi-akun, jangan menjalankan dua task random dengan session yang sama. Gunakan **Profiles**:
 
-## 11. Non-Python Task (Bash, Node, dll)
+1. Buat profile untuk setiap akun.
+2. Set session profile.
+3. Set default task.
+4. Jalankan **Run Profile**.
+5. Tambahkan takeover schedule jika ada event jam tertentu.
 
-Controller bukan hanya untuk Python! Task bisa berupa **script bash**, **Node.js**, **Ruby**, atau **executable apapun**.
+Takeover behavior:
 
-### Auto-Detect Runner
+- Saat jadwal takeover masuk, default task profile dihentikan.
+- Takeover task dijalankan dengan `PROFILE_MODE=TAKEOVER`.
+- Jika script takeover exit sendiri, controller langsung balik ke default.
+- Jika durasi habis, controller stop takeover lalu balik ke default.
+- Jika takeover crash, error dicatat dan controller tetap mencoba balik ke default.
 
-Controller otomatis mendeteksi runner berdasarkan extension file:
+Session safety:
 
-| Extension | Runner | Contoh |
-|-----------|--------|--------|
-| `.py` | `python` | `python pet.py` |
-| `.sh` / `.bash` | `bash` | `bash farm.sh` |
-| `.js` | `node` | `node scan.js` |
-| `.ts` | `npx` | `npx bot.ts` |
-| `.rb` | `ruby` | `ruby worker.rb` |
-| `.pl` | `perl` | `perl bot.pl` |
-| `.lua` | `lua` | `lua script.lua` |
-| `.ps1` | `pwsh` | `pwsh task.ps1` |
-| `.bat` / `.cmd` / `.exe` | langsung | `task.bat` |
+- Satu session hanya boleh dipakai oleh satu profile aktif.
+- Dua profile dengan session berbeda boleh jalan paralel.
+- Task lama tetap bisa **Run Now** manual untuk debugging, tapi schedule utama ada di Profiles.
 
-### Override Runner
+## Cara Update Project
 
-Jika auto-detect tidak sesuai, override via **Set Runner** di bot atau **TASK_CONFIG_RUNNER**:
-
-```
-TASK_CONFIG_RUNNER=python3
-TASK_CONFIG_RUNNER=/usr/local/bin/node
-TASK_CONFIG_RUNNER=off       # jalankan langsung tanpa runner
-```
-
-Dari bot: Buka Task Detail > **Set Runner** > kirim nama runner atau `auto`/`off`.
-
-### Bash Task: Contoh
+Sebelum update, backup:
 
 ```bash
-#!/bin/bash
-
-cleanup() {
-    echo "[$(date)] Shutdown rapi..."
-    exit 0
-}
-
-trap cleanup SIGINT SIGTERM
-
-echo "Task dimulai: $TASK_NAME"
-echo "Session: $TASK_SESSION_PROFILE"
-echo "Config: $TASK_CONFIG_TARGET_SPOT"
-
-while true; do
-    echo "tick"
-    sleep 30
-done
+copy .env .env.backup
+xcopy sessions sessions_backup /E /I
+xcopy data data_backup /E /I
 ```
 
-### Aturan untuk Non-Python Task
+Linux/macOS:
 
-| # | Aturan | Alasan |
-|---|--------|--------|
-| 1 | Handle SIGINT/SIGTERM dengan `trap` | Controller kirim sinyal stop ke semua proses |
-| 2 | Gunakan `sleep` (bukan `sleep` blocking di Python) | Bash `sleep` sudah non-blocking untuk sinyal |
-| 3 | Baca config dari env var `TASK_CONFIG_*` | Controller inject semua config sebagai env var |
-| 4 | Output ke stdout/stderr | Otomatis ditangkap ke log file |
-| 5 | Exit code 0 = sukses, non-0 = crash | Controller membedakan intentional stop vs crash |
-
-### Env Var yang Tersedia
-
-Semua env var standar tetap tersedia untuk task non-Python:
-
-- `TASK_NAME` — nama task
-- `TASK_RUN_ID` — ID unik per run
-- `TASK_SESSION_PROFILE` — nama session
-- `TASK_SESSION_PATH` — path file session
-- `TG_API_ID` / `TG_API_HASH` — credential Telegram
-- `TASK_CONFIG_*` — config dari bot
-
-### Diagram Alur Stop
-
+```bash
+cp .env .env.backup
+cp -r sessions sessions_backup
+cp -r data data_backup
 ```
-+-----------------------------------------------------------+
-|                 CONTROLLER: Stop Task                      |
-+---------------------------+-------------------------------+
-                            |
-                            v
-                 +------------------------+
-                 |   Kirim SIGINT         |
-                 +----------+-------------+
-                            |
-             +---------
+
+Lalu update:
+
+```bash
+git pull
+pip install -r requirements.txt
+python tools/setup_check.py
+python run_bot.py
+```

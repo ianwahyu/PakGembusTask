@@ -11,6 +11,9 @@ from app.models import (
     DiscoveredSession,
     DiscoveredTask,
     EventRecord,
+    ProfileRecord,
+    ProfileRuntimeRecord,
+    ProfileScheduleRecord,
     RuntimeState,
     SessionProfile,
     TaskConfig,
@@ -108,6 +111,50 @@ class Database:
                     PRIMARY KEY (task_id, key),
                     FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
                 );
+
+                CREATE TABLE IF NOT EXISTS profiles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    session_profile_id INTEGER,
+                    default_task_id INTEGER,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    schedule_enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (session_profile_id) REFERENCES session_profiles(id) ON DELETE SET NULL,
+                    FOREIGN KEY (default_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS profile_schedules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile_id INTEGER NOT NULL,
+                    task_id INTEGER NOT NULL,
+                    daily_time TEXT NOT NULL,
+                    duration_minutes INTEGER NOT NULL DEFAULT 30,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    order_index INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE,
+                    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS profile_runtime_state (
+                    profile_id INTEGER PRIMARY KEY,
+                    profile_name TEXT,
+                    active_task_id INTEGER,
+                    active_task_name TEXT,
+                    profile_schedule_id INTEGER,
+                    run_id TEXT,
+                    pid INTEGER,
+                    started_at TEXT,
+                    mode TEXT,
+                    status TEXT NOT NULL DEFAULT 'idle',
+                    restart_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+                );
                 """
             )
             self._connection.execute(
@@ -160,6 +207,53 @@ class Database:
             )
         except sqlite3.OperationalError:
             pass
+        self._connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                session_profile_id INTEGER,
+                default_task_id INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                schedule_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (session_profile_id) REFERENCES session_profiles(id) ON DELETE SET NULL,
+                FOREIGN KEY (default_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS profile_schedules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                daily_time TEXT NOT NULL,
+                duration_minutes INTEGER NOT NULL DEFAULT 30,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                order_index INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS profile_runtime_state (
+                profile_id INTEGER PRIMARY KEY,
+                profile_name TEXT,
+                active_task_id INTEGER,
+                active_task_name TEXT,
+                profile_schedule_id INTEGER,
+                run_id TEXT,
+                pid INTEGER,
+                started_at TEXT,
+                mode TEXT,
+                status TEXT NOT NULL DEFAULT 'idle',
+                restart_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (profile_id) REFERENCES profiles(id) ON DELETE CASCADE
+            );
+            """
+        )
 
     @staticmethod
     def _utcnow() -> str:
@@ -679,6 +773,289 @@ class Database:
                 (task_id, key),
             )
 
+    def create_profile(self, name: str) -> int:
+        now = self._utcnow()
+        with self._lock, self._connection:
+            cursor = self._connection.execute(
+                """
+                INSERT INTO profiles (
+                    name,
+                    session_profile_id,
+                    default_task_id,
+                    enabled,
+                    schedule_enabled,
+                    created_at,
+                    updated_at
+                )
+                VALUES (?, NULL, NULL, 1, 1, ?, ?)
+                """,
+                (name, now, now),
+            )
+            return int(cursor.lastrowid)
+
+    def list_profiles(self) -> list[ProfileRecord]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT
+                    p.*,
+                    s.name AS session_profile_name,
+                    t.name AS default_task_name
+                FROM profiles AS p
+                LEFT JOIN session_profiles AS s ON s.id = p.session_profile_id
+                LEFT JOIN tasks AS t ON t.id = p.default_task_id
+                ORDER BY p.name ASC
+                """
+            ).fetchall()
+        return [self._profile_from_row(row) for row in rows]
+
+    def get_profile(self, profile_id: int) -> ProfileRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT
+                    p.*,
+                    s.name AS session_profile_name,
+                    t.name AS default_task_name
+                FROM profiles AS p
+                LEFT JOIN session_profiles AS s ON s.id = p.session_profile_id
+                LEFT JOIN tasks AS t ON t.id = p.default_task_id
+                WHERE p.id = ?
+                """,
+                (profile_id,),
+            ).fetchone()
+        return self._profile_from_row(row) if row else None
+
+    def update_profile(self, profile_id: int, **fields: object) -> None:
+        if not fields:
+            return
+        allowed_fields = {"name", "session_profile_id", "default_task_id", "enabled", "schedule_enabled"}
+        for key in fields:
+            if key not in allowed_fields:
+                raise ValueError(f"Unsupported profile field: {key}")
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        values = [self._bool_to_int_if_needed(value) for value in fields.values()]
+        values.extend([self._utcnow(), profile_id])
+        with self._lock, self._connection:
+            self._connection.execute(
+                f"UPDATE profiles SET {assignments}, updated_at = ? WHERE id = ?",
+                values,
+            )
+
+    def delete_profile(self, profile_id: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
+
+    def create_profile_schedule(
+        self,
+        *,
+        profile_id: int,
+        task_id: int,
+        daily_time: str,
+        duration_minutes: int,
+    ) -> int:
+        now = self._utcnow()
+        with self._lock, self._connection:
+            max_order = self._connection.execute(
+                "SELECT COALESCE(MAX(order_index), 0) AS max_order FROM profile_schedules WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()["max_order"]
+            cursor = self._connection.execute(
+                """
+                INSERT INTO profile_schedules (
+                    profile_id,
+                    task_id,
+                    daily_time,
+                    duration_minutes,
+                    enabled,
+                    order_index,
+                    created_at,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (profile_id, task_id, daily_time, duration_minutes, int(max_order) + 1, now, now),
+            )
+            return int(cursor.lastrowid)
+
+    def list_profile_schedules(self, profile_id: int | None = None) -> list[ProfileScheduleRecord]:
+        with self._lock:
+            query = """
+                SELECT
+                    ps.*,
+                    p.name AS profile_name,
+                    t.name AS task_name
+                FROM profile_schedules AS ps
+                LEFT JOIN profiles AS p ON p.id = ps.profile_id
+                LEFT JOIN tasks AS t ON t.id = ps.task_id
+            """
+            params: list[object] = []
+            if profile_id is not None:
+                query += " WHERE ps.profile_id = ?"
+                params.append(profile_id)
+            query += " ORDER BY ps.daily_time ASC, ps.order_index ASC, ps.id ASC"
+            rows = self._connection.execute(query, params).fetchall()
+        return [self._profile_schedule_from_row(row) for row in rows]
+
+    def list_enabled_profile_schedules(self) -> list[ProfileScheduleRecord]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT
+                    ps.*,
+                    p.name AS profile_name,
+                    t.name AS task_name
+                FROM profile_schedules AS ps
+                INNER JOIN profiles AS p ON p.id = ps.profile_id
+                LEFT JOIN tasks AS t ON t.id = ps.task_id
+                WHERE ps.enabled = 1 AND p.enabled = 1 AND p.schedule_enabled = 1
+                ORDER BY ps.daily_time ASC, ps.order_index ASC, ps.id ASC
+                """
+            ).fetchall()
+        return [self._profile_schedule_from_row(row) for row in rows]
+
+    def get_profile_schedule(self, schedule_id: int) -> ProfileScheduleRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT
+                    ps.*,
+                    p.name AS profile_name,
+                    t.name AS task_name
+                FROM profile_schedules AS ps
+                LEFT JOIN profiles AS p ON p.id = ps.profile_id
+                LEFT JOIN tasks AS t ON t.id = ps.task_id
+                WHERE ps.id = ?
+                """,
+                (schedule_id,),
+            ).fetchone()
+        return self._profile_schedule_from_row(row) if row else None
+
+    def update_profile_schedule(self, schedule_id: int, **fields: object) -> None:
+        if not fields:
+            return
+        allowed_fields = {"profile_id", "task_id", "daily_time", "duration_minutes", "enabled", "order_index"}
+        for key in fields:
+            if key not in allowed_fields:
+                raise ValueError(f"Unsupported profile schedule field: {key}")
+        assignments = ", ".join(f"{key} = ?" for key in fields)
+        values = [self._bool_to_int_if_needed(value) for value in fields.values()]
+        values.extend([self._utcnow(), schedule_id])
+        with self._lock, self._connection:
+            self._connection.execute(
+                f"UPDATE profile_schedules SET {assignments}, updated_at = ? WHERE id = ?",
+                values,
+            )
+
+    def delete_profile_schedule(self, schedule_id: int) -> None:
+        with self._lock, self._connection:
+            self._connection.execute("DELETE FROM profile_schedules WHERE id = ?", (schedule_id,))
+
+    def set_profile_runtime_state(
+        self,
+        *,
+        profile_id: int,
+        profile_name: str | None,
+        active_task_id: int | None,
+        active_task_name: str | None,
+        profile_schedule_id: int | None,
+        run_id: str | None,
+        pid: int | None,
+        started_at: str | None,
+        mode: str | None,
+        status: str,
+        restart_count: int,
+        last_error: str | None,
+    ) -> None:
+        now = self._utcnow()
+        with self._lock, self._connection:
+            self._connection.execute(
+                """
+                INSERT INTO profile_runtime_state (
+                    profile_id,
+                    profile_name,
+                    active_task_id,
+                    active_task_name,
+                    profile_schedule_id,
+                    run_id,
+                    pid,
+                    started_at,
+                    mode,
+                    status,
+                    restart_count,
+                    last_error,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(profile_id) DO UPDATE SET
+                    profile_name = excluded.profile_name,
+                    active_task_id = excluded.active_task_id,
+                    active_task_name = excluded.active_task_name,
+                    profile_schedule_id = excluded.profile_schedule_id,
+                    run_id = excluded.run_id,
+                    pid = excluded.pid,
+                    started_at = excluded.started_at,
+                    mode = excluded.mode,
+                    status = excluded.status,
+                    restart_count = excluded.restart_count,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    profile_id,
+                    profile_name,
+                    active_task_id,
+                    active_task_name,
+                    profile_schedule_id,
+                    run_id,
+                    pid,
+                    started_at,
+                    mode,
+                    status,
+                    restart_count,
+                    last_error,
+                    now,
+                ),
+            )
+
+    def clear_profile_runtime_state(
+        self,
+        profile_id: int,
+        *,
+        profile_name: str | None = None,
+        status: str = "idle",
+        last_error: str | None = None,
+    ) -> None:
+        self.set_profile_runtime_state(
+            profile_id=profile_id,
+            profile_name=profile_name,
+            active_task_id=None,
+            active_task_name=None,
+            profile_schedule_id=None,
+            run_id=None,
+            pid=None,
+            started_at=None,
+            mode=None,
+            status=status,
+            restart_count=0,
+            last_error=last_error,
+        )
+
+    def list_profile_runtime_states(self) -> list[ProfileRuntimeRecord]:
+        with self._lock:
+            rows = self._connection.execute(
+                "SELECT * FROM profile_runtime_state ORDER BY profile_name ASC, profile_id ASC"
+            ).fetchall()
+        return [self._profile_runtime_from_row(row) for row in rows]
+
+    def get_profile_runtime_state(self, profile_id: int) -> ProfileRuntimeRecord | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT * FROM profile_runtime_state WHERE profile_id = ?",
+                (profile_id,),
+            ).fetchone()
+        return self._profile_runtime_from_row(row) if row else None
+
     def close(self) -> None:
         with self._lock:
             self._connection.close()
@@ -779,5 +1156,54 @@ class Database:
             task_id=int(row["task_id"]),
             key=str(row["key"]),
             value=str(row["value"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _profile_from_row(row: sqlite3.Row) -> ProfileRecord:
+        return ProfileRecord(
+            id=int(row["id"]),
+            name=str(row["name"]),
+            session_profile_id=int(row["session_profile_id"]) if row["session_profile_id"] is not None else None,
+            session_profile_name=row["session_profile_name"],
+            default_task_id=int(row["default_task_id"]) if row["default_task_id"] is not None else None,
+            default_task_name=row["default_task_name"],
+            enabled=bool(row["enabled"]),
+            schedule_enabled=bool(row["schedule_enabled"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _profile_schedule_from_row(row: sqlite3.Row) -> ProfileScheduleRecord:
+        return ProfileScheduleRecord(
+            id=int(row["id"]),
+            profile_id=int(row["profile_id"]),
+            profile_name=row["profile_name"],
+            task_id=int(row["task_id"]),
+            task_name=row["task_name"],
+            daily_time=str(row["daily_time"]),
+            duration_minutes=int(row["duration_minutes"]),
+            enabled=bool(row["enabled"]),
+            order_index=int(row["order_index"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _profile_runtime_from_row(row: sqlite3.Row) -> ProfileRuntimeRecord:
+        return ProfileRuntimeRecord(
+            profile_id=int(row["profile_id"]),
+            profile_name=row["profile_name"],
+            active_task_id=int(row["active_task_id"]) if row["active_task_id"] is not None else None,
+            active_task_name=row["active_task_name"],
+            profile_schedule_id=int(row["profile_schedule_id"]) if row["profile_schedule_id"] is not None else None,
+            run_id=row["run_id"],
+            pid=int(row["pid"]) if row["pid"] is not None else None,
+            started_at=row["started_at"],
+            mode=row["mode"],
+            status=str(row["status"]),
+            restart_count=int(row["restart_count"]),
+            last_error=row["last_error"],
             updated_at=str(row["updated_at"]),
         )

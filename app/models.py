@@ -97,6 +97,52 @@ class TaskConfig:
 
 
 @dataclass(slots=True)
+class ProfileRecord:
+    id: int
+    name: str
+    session_profile_id: int | None
+    session_profile_name: str | None
+    default_task_id: int | None
+    default_task_name: str | None
+    enabled: bool
+    schedule_enabled: bool
+    created_at: str
+    updated_at: str
+
+
+@dataclass(slots=True)
+class ProfileScheduleRecord:
+    id: int
+    profile_id: int
+    profile_name: str | None
+    task_id: int
+    task_name: str | None
+    daily_time: str
+    duration_minutes: int
+    enabled: bool
+    order_index: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(slots=True)
+class ProfileRuntimeRecord:
+    profile_id: int
+    profile_name: str | None
+    active_task_id: int | None
+    active_task_name: str | None
+    profile_schedule_id: int | None
+    run_id: str | None
+    pid: int | None
+    started_at: str | None
+    mode: str | None
+    status: str
+    restart_count: int
+    last_error: str | None
+    updated_at: str
+
+
+@dataclass(slots=True)
 class SlotWinner:
     task: TaskRecord
     anchor_at: datetime
