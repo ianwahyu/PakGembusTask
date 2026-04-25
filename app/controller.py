@@ -17,11 +17,11 @@ from app.logging_utils import setup_logging, tail_file
 from app.models import TaskRecord
 from app.runtime import TaskRuntimeManager
 from app.schedule_logic import format_local_date, next_schedule, schedule_lines, validate_daily_time, winner_for_now
-from app.ui_text import EMOJI, bold, code, escape_md, hint, join_lines, kv, notice, screen_title, section, status_line
+from app.ui_text import EMOJI, badge, bold, btn, code, divider, escape_md, hint, join_lines, kv, notice, screen_title, section, status_line
 
 PAGE_SIZE = 6
 EVENT_PAGE_SIZE = 8
-SEPARATOR = "\u2501" * 20
+SEPARATOR = divider(20)
 MARKDOWN_PARSE_MODE = "md"
 
 
@@ -869,16 +869,17 @@ class ControllerApp:
 
         lines = [
             screen_title(EMOJI["dashboard"], "Pak Gembus Controller"),
-            hint(f"{escape_md(now.strftime('%d %b %Y %H:%M'))} WIB • remote control harian Anda"),
+            hint(f"{escape_md(now.strftime('%d %b %Y %H:%M'))} WIB"),
             "",
             status_icon,
+            divider(),
             kv("Scheduler", runtime.scheduler_status.upper(), code_style=True),
             kv("Task aktif", task_label, code_style=True),
             kv("Uptime", uptime, code_style=True),
             kv("Session", session_name, code_style=True),
             kv("Restarts", runtime.restart_count, code_style=True),
             "",
-            section("Ringkasan Hari Ini", EMOJI["schedule"]),
+            section("Hari Ini", EMOJI["schedule"]),
             kv(
                 "Next",
                 f"{upcoming.task.name} @ {upcoming.scheduled_at.strftime('%H:%M')}" if upcoming else "-",
@@ -886,10 +887,8 @@ class ControllerApp:
             ),
             kv("Slot aktif", current_slot.task.name if current_slot else "-", code_style=True),
             "",
-            section("Ringkasan Sistem", EMOJI["info"]),
-            kv("Tasks", len(tasks), code_style=True),
-            kv("Sessions", len(sessions), code_style=True),
-            kv("Profiles", len(profiles), code_style=True),
+            section("Sistem", EMOJI["info"]),
+            f"{badge(len(tasks), 'task')} Tasks   {badge(len(sessions), 'session')} Sessions   {badge(len(profiles), 'user')} Profiles",
             kv("Profile aktif", sum(1 for state in profile_states if state.active_task_id is not None), code_style=True),
             kv("Last error", runtime.last_error or "-", code_style=True),
         ]
@@ -905,11 +904,11 @@ class ControllerApp:
             lines.extend(["", self._info_notice(notice)])
 
         buttons = [
-            [Button.inline("\u25b6 Run", b"nav:quickrun"), Button.inline("\u23f9 Stop", b"task:confirm_stop_active"), Button.inline("\U0001f504 Refresh", b"act:refresh")],
-            [Button.inline("Pause Scheduler", b"sched:pause") if runtime.scheduler_status == "active" else Button.inline("Resume Scheduler", b"sched:resume")],
-            [Button.inline("Profiles", b"nav:profiles:0"), Button.inline("Tasks", b"nav:tasks:0"), Button.inline("Schedule", b"nav:sched:0")],
-            [Button.inline("Sessions", b"nav:sess:0"), Button.inline("Logs", b"nav:logs"), Button.inline("Users", b"nav:users:0")],
-            [Button.inline("Help / Tutorial", b"nav:help")],
+            [Button.inline(btn("run", "Run"), b"nav:quickrun"), Button.inline(btn("stop", "Stop"), b"task:confirm_stop_active"), Button.inline(btn("refresh", "Refresh"), b"act:refresh")],
+            [Button.inline(btn("paused", "Pause Scheduler"), b"sched:pause") if runtime.scheduler_status == "active" else Button.inline(btn("run", "Resume Scheduler"), b"sched:resume")],
+            [Button.inline(btn("user", "Profiles"), b"nav:profiles:0"), Button.inline(btn("task", "Tasks"), b"nav:tasks:0"), Button.inline(btn("schedule", "Schedule"), b"nav:sched:0")],
+            [Button.inline(btn("session", "Sessions"), b"nav:sess:0"), Button.inline(btn("log", "Logs"), b"nav:logs"), Button.inline(btn("user", "Users"), b"nav:users:0")],
+            [Button.inline(btn("info", "Help"), b"nav:help")],
         ]
         await self._render(event, "\n".join(lines), buttons)
 
@@ -925,10 +924,10 @@ class ControllerApp:
             lines.append(notice("warning", "Belum ada task yang siap dijalankan."))
         else:
             for task in available[:PAGE_SIZE]:
-                lines.append(f"• {code(task.name)}")
+                lines.append(f"{EMOJI['run']} {code(task.name)}")
 
-        buttons = [[Button.inline(t.name[:45], f"task:run:{t.id}".encode())] for t in available]
-        buttons.append([Button.inline("Back", b"nav:home")])
+        buttons = [[Button.inline(btn("run", t.name[:38]), f"task:run:{t.id}".encode())] for t in available]
+        buttons.append([Button.inline(btn("back", "Dashboard"), b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_help(self, event) -> None:
@@ -954,7 +953,7 @@ class ControllerApp:
             [Button.inline("6. Logs & Monitoring", b"help:page:6")],
             [Button.inline("7. Buat Script Baru", b"help:page:7")],
             [Button.inline("8. Command Cheat Sheet", b"help:page:8")],
-            [Button.inline("Back", b"nav:home")],
+            [Button.inline(btn("back", "Dashboard"), b"nav:home")],
         ]
         await self._render(event, "\n".join(lines), buttons)
 
@@ -968,15 +967,15 @@ class ControllerApp:
 
         buttons = []
         if page > 1:
-            buttons.append([Button.inline("< Prev", f"help:page:{page - 1}".encode())])
+            buttons.append([Button.inline("\u25c0 Prev", f"help:page:{page - 1}".encode())])
         if extra_buttons:
             buttons.extend(extra_buttons)
         if page < len(pages):
             if page > 1:
-                buttons[-1].append(Button.inline("Next >", f"help:page:{page + 1}".encode()))
+                buttons[-1].append(Button.inline("Next \u25b6", f"help:page:{page + 1}".encode()))
             else:
-                buttons.append([Button.inline("Next >", f"help:page:{page + 1}".encode())])
-        buttons.append([Button.inline("Menu Tutorial", b"nav:help"), Button.inline("Dashboard", b"nav:home")])
+                buttons.append([Button.inline("Next \u25b6", f"help:page:{page + 1}".encode())])
+        buttons.append([Button.inline(btn("info", "Tutorial"), b"nav:help"), Button.inline(btn("dashboard", "Dashboard"), b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
     @staticmethod
@@ -1274,16 +1273,17 @@ class ControllerApp:
             "",
         ]
         for task in chunk:
-            enabled = "ON" if task.enabled else "OFF"
-            available = "OK" if task.available else "MISSING"
+            enabled = badge("ON", "success") if task.enabled else badge("OFF", "paused")
+            available = badge("OK", "success") if task.available else badge("MISSING", "warning")
             schedule = task.daily_time or "-"
             schedule_state = "SCHED" if task.schedule_enabled else "MANUAL"
             runner = task.runner or "auto"
             task_type = "CMD" if task.task_type == "command" else "FILE"
             source = task.entry_command if task.task_type == "command" else runner
             lines.append(
-                f"{code(task.name)} • {escape_md(task_type)} • {escape_md(enabled)}/{escape_md(available)} • "
-                f"{escape_md(schedule_state)} • {code(schedule)} • {code(source or '-')}"
+                f"{code(task.name)}\n"
+                f"{enabled} {available} {badge(task_type, 'task')} {badge(schedule_state, 'schedule')}\n"
+                f"{kv('Jam', schedule, code_style=True)}  {kv('Runner', source or '-', code_style=True)}"
             )
         if not chunk:
             lines.append(notice("warning", "Belum ada task di folder `tasks/`."))
@@ -1292,8 +1292,8 @@ class ControllerApp:
 
         buttons = [[Button.inline(self._short_task_label(task), f"task:view:{task.id}".encode())] for task in chunk]
         buttons.extend(self._pager_buttons("nav:tasks", page, total_pages))
-        buttons.append([Button.inline("+ New Command Task", b"task:new_command")])
-        buttons.append([Button.inline("Back", b"nav:home")])
+        buttons.append([Button.inline(btn("add", "Command Task"), b"task:new_command")])
+        buttons.append([Button.inline(btn("back", "Dashboard"), b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_task_detail(self, event, task_id: int, notice: str | None = None) -> None:
@@ -1308,7 +1308,8 @@ class ControllerApp:
 
         configs = self.database.list_task_configs(task.id)
 
-        lines = [screen_title(EMOJI["task"], "Task Detail"), ""]
+        active_kind = "running" if runtime.active_task_id == task.id else "idle"
+        lines = [screen_title(EMOJI["task"], "Task Detail"), status_line(active_kind, "AKTIF" if runtime.active_task_id == task.id else "IDLE"), divider()]
         lines.append(kv("Nama", task.name, code_style=True))
         lines.append(kv("Tipe", "command" if task.task_type == "command" else "discovered_file", code_style=True))
         if task.task_type == "command":
@@ -1329,7 +1330,7 @@ class ControllerApp:
         lines.append(kv("Sedang aktif", active_marker, code_style=True))
         if runtime.active_task_id == task.id:
             lines.append(kv("Uptime", uptime, code_style=True))
-        lines.extend(["", section("Riwayat", EMOJI["info"])])
+        lines.extend(["", divider(), section("Riwayat", EMOJI["info"])])
         lines.append(kv("Last run", self._format_maybe_dt(task.last_run_at), code_style=True))
         lines.append(kv("Last exit code", task.last_exit_code if task.last_exit_code is not None else "-", code_style=True))
         lines.append(kv("Total restarts", task.total_restarts or 0, code_style=True))
@@ -1342,39 +1343,39 @@ class ControllerApp:
 
         buttons = [
             [
-                Button.inline("Disable" if task.enabled else "Enable", f"task:toggle:{task.id}".encode()),
-                Button.inline("Auto Restart", f"task:auto:{task.id}".encode()),
+                Button.inline(btn("paused", "Disable") if task.enabled else btn("success", "Enable"), f"task:toggle:{task.id}".encode()),
+                Button.inline(btn("refresh", "Auto Restart"), f"task:auto:{task.id}".encode()),
             ],
             [
-                Button.inline("Set Time", f"task:time:{task.id}".encode()),
+                Button.inline(btn("schedule", "Set Time"), f"task:time:{task.id}".encode()),
                 Button.inline("Schedule ON/OFF", f"task:schedule_toggle:{task.id}".encode()),
-                Button.inline("Pick Session", f"task:sess:{task.id}:0".encode()),
+                Button.inline(btn("session", "Session"), f"task:sess:{task.id}:0".encode()),
             ],
             [
-                Button.inline("Config", f"task:config:{task.id}".encode()),
-                Button.inline("Run Now", f"task:run:{task.id}".encode()),
+                Button.inline(btn("config", "Config"), f"task:config:{task.id}".encode()),
+                Button.inline(btn("run", "Run Now"), f"task:run:{task.id}".encode()),
             ],
             [
-                Button.inline("Stop Active", f"task:stop:{task.id}".encode()),
-                Button.inline("Task Log", f"log:task:{task.id}:50".encode()),
+                Button.inline(btn("stop", "Stop Active"), f"task:stop:{task.id}".encode()),
+                Button.inline(btn("log", "Task Log"), f"log:task:{task.id}:50".encode()),
             ],
             [
                 Button.inline("Move Up", f"task:move:{task.id}:up".encode()),
                 Button.inline("Move Down", f"task:move:{task.id}:down".encode()),
             ],
-            [Button.inline("Back", b"nav:tasks:0"), Button.inline("Help", b"help:page:4")],
+            [Button.inline(btn("back", "Tasks"), b"nav:tasks:0"), Button.inline(btn("info", "Help"), b"help:page:4")],
         ]
         if task.task_type == "command":
             buttons.insert(
                 2,
                 [
-                    Button.inline("Set Command", f"task:edit_command:{task.id}".encode()),
-                    Button.inline("Set Args", f"task:edit_args:{task.id}".encode()),
-                    Button.inline("Set Workdir", f"task:edit_workdir:{task.id}".encode()),
+                    Button.inline("Command", f"task:edit_command:{task.id}".encode()),
+                    Button.inline("Args", f"task:edit_args:{task.id}".encode()),
+                    Button.inline("Workdir", f"task:edit_workdir:{task.id}".encode()),
                 ],
             )
         else:
-            buttons[1].append(Button.inline("Set Runner", f"task:runner:{task.id}".encode()))
+            buttons[1].append(Button.inline("Runner", f"task:runner:{task.id}".encode()))
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_task_config(self, event, task_id: int, notice: str | None = None) -> None:
@@ -1395,10 +1396,10 @@ class ControllerApp:
 
         buttons = []
         for cfg in configs:
-            buttons.append([Button.inline(f"Edit {cfg.key}", f"task:config_edit:{task_id}:{cfg.key}".encode())])
-            buttons.append([Button.inline(f"Del {cfg.key}", f"task:config_del:{task_id}:{cfg.key}".encode())])
-        buttons.append([Button.inline("+ Tambah Config", f"task:config_add:{task_id}".encode())])
-        buttons.append([Button.inline("Back", f"task:view:{task_id}".encode()), Button.inline("Help", b"help:page:5")])
+            buttons.append([Button.inline(btn("edit", f"Edit {cfg.key}")[:50], f"task:config_edit:{task_id}:{cfg.key}".encode())])
+            buttons.append([Button.inline(btn("delete", f"Hapus {cfg.key}")[:50], f"task:config_del:{task_id}:{cfg.key}".encode())])
+        buttons.append([Button.inline(btn("add", "Tambah Config"), f"task:config_add:{task_id}".encode())])
+        buttons.append([Button.inline(btn("back", "Task"), f"task:view:{task_id}".encode()), Button.inline(btn("info", "Help"), b"help:page:5")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_schedule_page(self, event, page: int, notice: str | None = None) -> None:
@@ -1459,20 +1460,20 @@ class ControllerApp:
             buttons.append(
                 [
                     Button.inline("Open", f"task:view:{task.id}".encode()),
-                    Button.inline("Set Time", f"sched:time:{task.id}:{page}".encode()),
+                    Button.inline(btn("schedule", "Time"), f"sched:time:{task.id}:{page}".encode()),
                     Button.inline("OFF" if task.schedule_enabled else "ON", f"sched:toggle:{task.id}:{page}".encode()),
                 ]
             )
         buttons.extend(self._pager_buttons("nav:sched", page, total_pages))
         buttons.append(
             [
-                Button.inline("Pause Scheduler", b"sched:pause")
+                Button.inline(btn("paused", "Pause"), b"sched:pause")
                 if runtime.scheduler_status == "active"
-                else Button.inline("Resume Scheduler", b"sched:resume"),
-                Button.inline("Profiles", b"nav:profiles:0"),
+                else Button.inline(btn("run", "Resume"), b"sched:resume"),
+                Button.inline(btn("user", "Profiles"), b"nav:profiles:0"),
             ]
         )
-        buttons.append([Button.inline("Back", b"nav:home")])
+        buttons.append([Button.inline(btn("back", "Dashboard"), b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_schedule_order_page(self, event, page: int, notice: str | None = None) -> None:
@@ -1498,12 +1499,12 @@ class ControllerApp:
             buttons.append(
                 [
                     Button.inline(f"{task.daily_time or '--:--'} {task.name}"[:36], f"task:view:{task.id}".encode()),
-                    Button.inline("Up", f"schedadv:move:{task.id}:up:{page}".encode()),
-                    Button.inline("Down", f"schedadv:move:{task.id}:down:{page}".encode()),
+                    Button.inline("\u25b2 Up", f"schedadv:move:{task.id}:up:{page}".encode()),
+                    Button.inline("\u25bc Down", f"schedadv:move:{task.id}:down:{page}".encode()),
                 ]
             )
         buttons.extend(self._pager_buttons("nav:schedadv", page, total_pages))
-        buttons.append([Button.inline("Back to Schedule", f"nav:sched:{page}".encode())])
+        buttons.append([Button.inline(btn("back", "Schedule"), f"nav:sched:{page}".encode())])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_profiles_page(self, event, page: int, notice: str | None = None) -> None:
@@ -1515,9 +1516,11 @@ class ControllerApp:
             state = states.get(profile.id)
             status = state.status if state else "idle"
             task_name = state.active_task_name if state and state.active_task_name else profile.default_task_name or "-"
+            status_kind = "running" if state and state.active_task_id is not None else "idle"
             lines.append(
-                f"{code(profile.name)} • {escape_md('ON' if profile.enabled else 'OFF')} • "
-                f"{escape_md(profile.session_profile_name or '-')} • {escape_md(task_name)} • {escape_md(status)}"
+                f"{code(profile.name)}\n"
+                f"{badge('ON' if profile.enabled else 'OFF', 'success' if profile.enabled else 'paused')} {badge(status.upper(), status_kind)}\n"
+                f"{kv('Session', profile.session_profile_name or '-', code_style=True)}  {kv('Task', task_name, code_style=True)}"
             )
         if not chunk:
             lines.append(notice("info", "Belum ada profile. Tekan + New Profile."))
@@ -1526,8 +1529,8 @@ class ControllerApp:
 
         buttons = [[Button.inline(profile.name[:45], f"profile:view:{profile.id}".encode())] for profile in chunk]
         buttons.extend(self._pager_buttons("nav:profiles", page, total_pages))
-        buttons.append([Button.inline("+ New Profile", b"profile:new")])
-        buttons.append([Button.inline("Back", b"nav:home")])
+        buttons.append([Button.inline(btn("add", "New Profile"), b"profile:new")])
+        buttons.append([Button.inline(btn("back", "Dashboard"), b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_profile_detail(self, event, profile_id: int, notice: str | None = None) -> None:
@@ -1561,19 +1564,19 @@ class ControllerApp:
 
         buttons = [
             [
-                Button.inline("Disable" if profile.enabled else "Enable", f"profile:toggle:{profile.id}".encode()),
+                Button.inline(btn("paused", "Disable") if profile.enabled else btn("success", "Enable"), f"profile:toggle:{profile.id}".encode()),
                 Button.inline("Schedule ON/OFF", f"profile:schetoggle:{profile.id}".encode()),
             ],
             [
-                Button.inline("Set Session", f"profile:picksess:{profile.id}:0".encode()),
-                Button.inline("Set Default", f"profile:pickdefault:{profile.id}:0".encode()),
+                Button.inline(btn("session", "Session"), f"profile:picksess:{profile.id}:0".encode()),
+                Button.inline(btn("task", "Default"), f"profile:pickdefault:{profile.id}:0".encode()),
             ],
             [
-                Button.inline("Run Profile", f"profile:run:{profile.id}".encode()),
-                Button.inline("Stop Profile", f"profile:stop:{profile.id}".encode()),
+                Button.inline(btn("run", "Run Profile"), f"profile:run:{profile.id}".encode()),
+                Button.inline(btn("stop", "Stop Profile"), f"profile:stop:{profile.id}".encode()),
             ],
-            [Button.inline("Schedules", f"profile:schedules:{profile.id}".encode())],
-            [Button.inline("Back", b"nav:profiles:0")],
+            [Button.inline(btn("schedule", "Schedules"), f"profile:schedules:{profile.id}".encode())],
+            [Button.inline(btn("back", "Profiles"), b"nav:profiles:0")],
         ]
         await self._render(event, "\n".join(lines), buttons)
 
@@ -1600,11 +1603,11 @@ class ControllerApp:
             buttons.append(
                 [
                     Button.inline("OFF" if schedule.enabled else "ON", f"profile:schedtoggle:{schedule.id}".encode()),
-                    Button.inline("Delete", f"profile:scheddel:{schedule.id}".encode()),
+                    Button.inline(btn("delete", "Delete"), f"profile:scheddel:{schedule.id}".encode()),
                 ]
             )
-        buttons.append([Button.inline("+ Add Takeover", f"profile:schedadd:{profile_id}:0".encode())])
-        buttons.append([Button.inline("Back", f"profile:view:{profile_id}".encode())])
+        buttons.append([Button.inline(btn("add", "Add Takeover"), f"profile:schedadd:{profile_id}:0".encode())])
+        buttons.append([Button.inline(btn("back", "Profile"), f"profile:view:{profile_id}".encode())])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_profile_session_picker(self, event, profile_id: int, page: int) -> None:
@@ -1619,7 +1622,7 @@ class ControllerApp:
             lines.append(f"{code(session.name)} • {escape_md('OK' if session.available else 'MISSING')}")
         buttons = [[Button.inline(session.name[:45], f"profile:setsess:{profile_id}:{session.id}".encode())] for session in chunk]
         buttons.extend(self._pager_buttons(f"profile:picksess:{profile_id}", page, total_pages))
-        buttons.append([Button.inline("Back", f"profile:view:{profile_id}".encode())])
+        buttons.append([Button.inline(btn("back", "Profile"), f"profile:view:{profile_id}".encode())])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_profile_task_picker(self, event, profile_id: int, page: int, *, mode: str) -> None:
@@ -1640,7 +1643,7 @@ class ControllerApp:
         pager_prefix = f"profile:pickdefault:{profile_id}" if mode == "default" else f"profile:schedadd:{profile_id}"
         buttons.extend(self._pager_buttons(pager_prefix, page, total_pages))
         back = f"profile:view:{profile_id}" if mode == "default" else f"profile:schedules:{profile_id}"
-        buttons.append([Button.inline("Back", back.encode())])
+        buttons.append([Button.inline(btn("back", "Profile"), back.encode())])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_sessions_page(self, event, page: int, notice: str | None = None) -> None:
@@ -1649,7 +1652,12 @@ class ControllerApp:
         lines = [screen_title(EMOJI["session"], "Sessions"), ""]
         for profile in chunk:
             cred = "custom creds" if profile.api_id and profile.api_hash else "uses .env creds"
-            lines.append(f"{code(profile.name)} • {escape_md('ON' if profile.active else 'OFF')} • {escape_md('OK' if profile.available else 'MISSING')} • {escape_md(cred)}")
+            lines.append(
+                f"{code(profile.name)}\n"
+                f"{badge('ON' if profile.active else 'OFF', 'success' if profile.active else 'paused')} "
+                f"{badge('OK' if profile.available else 'MISSING', 'success' if profile.available else 'warning')} "
+                f"{escape_md(cred)}"
+            )
         if not chunk:
             lines.append(notice("warning", "Belum ada file `.session` di folder sessions/."))
         if notice:
@@ -1657,7 +1665,7 @@ class ControllerApp:
 
         buttons = [[Button.inline(profile.name[:45], f"sess:view:{profile.id}".encode())] for profile in chunk]
         buttons.extend(self._pager_buttons("nav:sess", page, total_pages))
-        buttons.append([Button.inline("Back", b"nav:home")])
+        buttons.append([Button.inline(btn("back", "Dashboard"), b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_session_detail(self, event, session_id: int, notice: str | None = None) -> None:
@@ -1678,10 +1686,10 @@ class ControllerApp:
 
         buttons = [
             [
-                Button.inline("Set Creds", f"sess:cred:{profile.id}".encode()),
+                Button.inline(btn("config", "Creds"), f"sess:cred:{profile.id}".encode()),
                 Button.inline("Toggle Active", f"sess:toggle:{profile.id}".encode()),
             ],
-            [Button.inline("Back", b"nav:sess:0")],
+            [Button.inline(btn("back", "Sessions"), b"nav:sess:0")],
         ]
         await self._render(event, "\n".join(lines), buttons)
 
@@ -1698,9 +1706,9 @@ class ControllerApp:
             lines.append(f"{code(profile.name)} • {escape_md('ON' if profile.active else 'OFF')} • {escape_md('OK' if profile.available else 'MISSING')}")
 
         buttons = [[Button.inline(profile.name[:45], f"task:setsess:{task.id}:{profile.id}".encode())] for profile in chunk]
-        buttons.append([Button.inline("Clear Session", f"task:clearsess:{task.id}".encode())])
+        buttons.append([Button.inline(btn("delete", "Clear Session"), f"task:clearsess:{task.id}".encode())])
         buttons.extend(self._pager_buttons_for_picker(task.id, page, total_pages))
-        buttons.append([Button.inline("Back", f"task:view:{task.id}".encode())])
+        buttons.append([Button.inline(btn("back", "Task"), f"task:view:{task.id}".encode())])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_users_page(self, event, page: int, notice: str | None = None) -> None:
@@ -1714,10 +1722,10 @@ class ControllerApp:
         if notice:
             lines.extend(["", self._info_notice(notice)])
 
-        buttons = [[Button.inline(f"Remove {user_id}", f"user:del:{user_id}".encode())] for user_id in chunk]
-        buttons.append([Button.inline("Add User", b"user:add")])
+        buttons = [[Button.inline(btn("delete", f"Remove {user_id}"), f"user:del:{user_id}".encode())] for user_id in chunk]
+        buttons.append([Button.inline(btn("add", "Add User"), b"user:add")])
         buttons.extend(self._pager_buttons("nav:users", page, total_pages))
-        buttons.append([Button.inline("Back", b"nav:home")])
+        buttons.append([Button.inline(btn("back", "Dashboard"), b"nav:home")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_logs_page(self, event, notice: str | None = None) -> None:
@@ -1729,7 +1737,7 @@ class ControllerApp:
         if notice:
             lines.extend([self._info_notice(notice), ""])
 
-        buttons = [[Button.inline("Controller Log", b"log:controller")]]
+        buttons = [[Button.inline(btn("log", "Controller Log"), b"log:controller")]]
 
         runtime = self.runtime.runtime_state()
         if runtime.active_task_id is not None:
@@ -1742,13 +1750,13 @@ class ControllerApp:
                 buttons.append([Button.inline(label, f"log:task:{state.active_task_id}:50".encode())])
 
         buttons.append([Button.inline("Events (semua)", b"log:events::0")])
-        buttons.append([Button.inline("Events (ERROR)", b"log:events:ERROR:0")])
+        buttons.append([Button.inline(btn("error", "Events ERROR"), b"log:events:ERROR:0")])
 
         for task in self.database.list_tasks():
             log_name = task.name
             buttons.append([Button.inline(log_name[:45], f"log:task:{task.id}:50".encode())])
 
-        buttons.append([Button.inline("Back", b"nav:home"), Button.inline("Help", b"help:page:6")])
+        buttons.append([Button.inline(btn("back", "Dashboard"), b"nav:home"), Button.inline(btn("info", "Help"), b"help:page:6")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_events_page(self, event, *, level: str = "", page: int = 0) -> None:
@@ -1774,18 +1782,18 @@ class ControllerApp:
         if level_filter:
             buttons.append([Button.inline("Semua Level", b"log:events::0")])
         else:
-            buttons.append([Button.inline("ERROR Only", b"log:events:ERROR:0")])
+            buttons.append([Button.inline(btn("error", "ERROR Only"), b"log:events:ERROR:0")])
 
         if total_pages > 1:
             prev_page = max(page - 1, 0)
             next_page = min(page + 1, total_pages - 1)
             level_prefix = level_filter or ""
             buttons.append([
-                Button.inline("Prev", f"log:events:{level_prefix}:{prev_page}".encode()),
+                Button.inline("\u25c0 Prev", f"log:events:{level_prefix}:{prev_page}".encode()),
                 Button.inline(f"{page + 1}/{total_pages}", b"noop"),
-                Button.inline("Next", f"log:events:{level_prefix}:{next_page}".encode()),
+                Button.inline("Next \u25b6", f"log:events:{level_prefix}:{next_page}".encode()),
             ])
-        buttons.append([Button.inline("Back", b"nav:logs")])
+        buttons.append([Button.inline(btn("back", "Logs"), b"nav:logs")])
         await self._render(event, "\n".join(lines), buttons)
 
     async def _show_log_blob(self, event, *, title: str, body: str, task_id: int, lines: int) -> None:
@@ -1801,12 +1809,12 @@ class ControllerApp:
         else:
             line_buttons_row = []
 
-        buttons = [line_buttons_row, [Button.inline("Back", b"nav:logs")]] if line_buttons_row else [[Button.inline("Back", b"nav:logs")]]
+        buttons = [line_buttons_row, [Button.inline(btn("back", "Logs"), b"nav:logs")]] if line_buttons_row else [[Button.inline(btn("back", "Logs"), b"nav:logs")]]
         await self._render(event, "\n".join(log_lines), buttons)
 
     async def _show_text_blob(self, event, *, title: str, body: str, back_view: str) -> None:
         lines = [screen_title(EMOJI["info"], title), "", escape_md(body or "(kosong)")]
-        buttons = [[Button.inline("Back", self._view_to_back_button(back_view))]]
+        buttons = [[Button.inline(btn("back", "Back"), self._view_to_back_button(back_view))]]
         await self._render(event, "\n".join(lines), buttons)
 
     async def _open_view(self, event, view: str) -> None:
@@ -1869,9 +1877,9 @@ class ControllerApp:
         next_page = min(page + 1, total_pages - 1)
         return [
             [
-                Button.inline("Prev", f"{prefix}:{prev_page}".encode()),
+                Button.inline("\u25c0 Prev", f"{prefix}:{prev_page}".encode()),
                 Button.inline(f"{page + 1}/{total_pages}", b"noop"),
-                Button.inline("Next", f"{prefix}:{next_page}".encode()),
+                Button.inline("Next \u25b6", f"{prefix}:{next_page}".encode()),
             ]
         ]
 
@@ -1882,9 +1890,9 @@ class ControllerApp:
         next_page = min(page + 1, total_pages - 1)
         return [
             [
-                Button.inline("Prev", f"task:sess:{task_id}:{prev_page}".encode()),
+                Button.inline("\u25c0 Prev", f"task:sess:{task_id}:{prev_page}".encode()),
                 Button.inline(f"{page + 1}/{total_pages}", b"noop"),
-                Button.inline("Next", f"task:sess:{task_id}:{next_page}".encode()),
+                Button.inline("Next \u25b6", f"task:sess:{task_id}:{next_page}".encode()),
             ]
         ]
 
@@ -1941,7 +1949,7 @@ class ControllerApp:
         status = "ON" if task.enabled else "OFF"
         schedule = task.daily_time or "--:--"
         task_type = "CMD" if task.task_type == "command" else "FILE"
-        return f"{task_type} {status} {schedule} {task.name}"[:50]
+        return f"{EMOJI['task']} {task_type} {status} {schedule} {task.name}"[:50]
 
     @staticmethod
     def _args_input_to_json(raw: str) -> str:
